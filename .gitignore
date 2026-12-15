@@ -1,0 +1,26 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.pytest_cache/
+
+# Downloaded models & temporary render artifacts
+models/
+work/
+tmp/
+*.onnx
+*.bin
+*.mp4
+*.wav
+*.srt
+*.log
+
+# Environment & secrets (never commit)
+.env
+.env.*
+*.pem
+*.key
+credentials.json
+token.json

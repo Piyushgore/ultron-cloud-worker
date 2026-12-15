@@ -1,0 +1,215 @@
+"""Main entry point for the ULTRON GitHub Actions cloud production worker."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+import sys
+from typing import Any, Dict, List
+
+from worker.auth.oidc import GitHubOidcTokenProvider
+from worker.client.ultron_api import UltronWorkerClient
+from worker.pipeline.narration import synthesize_narration
+from worker.pipeline.qc import run_quality_check
+from worker.pipeline.render import render_final_video
+from worker.pipeline.scenes import generate_scene_clips
+from worker.pipeline.subtitles import generate_srt_subtitles
+from worker.storage.drive_uploader import GoogleDriveUploader
+
+
+class JobCancelledError(RuntimeError):
+    """Raised when the operator cancels the job mid-flight."""
+
+
+def _check_heartbeat(client: UltronWorkerClient, job_id: str) -> None:
+    hb = client.heartbeat(job_id)
+    if hb.get("cancelled"):
+        raise JobCancelledError(f"Job {job_id} was cancelled by the operator.")
+
+
+def run_job(
+    client: UltronWorkerClient,
+    job_id: str,
+    models_dir: Path,
+    work_dir: Path,
+) -> Dict[str, Any]:
+    """Execute a complete cloud production job end-to-end."""
+    claimed = client.claim_job(job_id)
+    job = claimed["job"]
+    drive_cfg = claimed["driveConfig"]
+    subfolders: Dict[str, str] = drive_cfg.get("subfolders") or {}
+
+    script = job.get("script") or {}
+    scenes: List[Dict[str, Any]] = script.get("scenes") or [
+        {
+            "title": job.get("ideaTitle") or "ULTRON Production",
+            "visualDescription": "Futuristic analytical interface",
+            "narration": f"{job.get('ideaTitle', 'ULTRON Studio production')} is now ready.",
+        }
+    ]
+
+    preset_spec = job.get("presetSpec") or {}
+    width = int(preset_spec.get("width") or 1280)
+    height = int(preset_spec.get("height") or 720)
+    fps = int(preset_spec.get("fps") or 24)
+    crf = int(preset_spec.get("crf") or 24)
+    max_threads = int(preset_spec.get("maxThreads") or 2)
+
+    job_work_dir = work_dir / job_id
+    job_work_dir.mkdir(parents=True, exist_ok=True)
+
+    # Stage 1: Narration
+    _check_heartbeat(client, job_id)
+    client.update_progress(
+        job_id,
+        status="NARRATION",
+        progress_pct=35,
+        current_stage_label="Synthesizing Kokoro voice narration",
+    )
+    narration_res = synthesize_narration(scenes, models_dir=models_dir, work_dir=job_work_dir)
+    provider_used = str(narration_res["providerUsed"])
+
+    # Stage 2: Scene frames
+    _check_heartbeat(client, job_id)
+    client.update_progress(
+        job_id,
+        status="ASSET_GENERATION",
+        progress_pct=55,
+        current_stage_label="Generating procedural 3D/HUD scene frames",
+        last_successful_stage="NARRATION",
+        narration_provider_used=provider_used,
+    )
+    scene_dirs = generate_scene_clips(
+        scenes=scenes,
+        scene_durations=narration_res["sceneDurations"],
+        width=width,
+        height=height,
+        fps=fps,
+        work_dir=job_work_dir,
+    )
+
+    # Stage 3: Subtitles
+    srt_path = job_work_dir / f"{job_id}.srt"
+    generate_srt_subtitles(scenes, narration_res["sceneDurations"], srt_path)
+
+    # Stage 4: FFmpeg Render
+    _check_heartbeat(client, job_id)
+    client.update_progress(
+        job_id,
+        status="RENDERING",
+        progress_pct=75,
+        current_stage_label="Rendering MP4 video with FFmpeg",
+        last_successful_stage="ASSET_GENERATION",
+        narration_provider_used=provider_used,
+    )
+    mp4_path = job_work_dir / f"{job_id}.mp4"
+    render_final_video(
+        scene_dirs=scene_dirs,
+        scene_durations=narration_res["sceneDurations"],
+        narration_wav=narration_res["wavPath"],
+        subtitle_srt=srt_path,
+        output_mp4=mp4_path,
+        width=width,
+        height=height,
+        fps=fps,
+        crf=crf,
+        max_threads=max_threads,
+    )
+
+    # Stage 5: Quality Control
+    _check_heartbeat(client, job_id)
+    client.update_progress(
+        job_id,
+        status="QUALITY_CHECK",
+        progress_pct=88,
+        current_stage_label="Verifying video & audio streams",
+        last_successful_stage="RENDERING",
+        narration_provider_used=provider_used,
+    )
+    qc_report = run_quality_check(mp4_path, srt_path)
+    if not qc_report.get("passed"):
+        raise RuntimeError(f"Quality control failed: {qc_report.get('issues')}")
+
+    # Stage 6: Upload artifacts to Google Drive
+    _check_heartbeat(client, job_id)
+    client.update_progress(
+        job_id,
+        status="QUALITY_CHECK",
+        progress_pct=94,
+        current_stage_label="Uploading finished artifacts to Google Drive",
+        last_successful_stage="QUALITY_CHECK",
+        narration_provider_used=provider_used,
+    )
+
+    def _fresh_drive_token() -> str:
+        tok = client.get_drive_token(job_id)
+        return str(tok["accessToken"])
+
+    uploader = GoogleDriveUploader(access_token_getter=_fresh_drive_token)
+    video_folder_id = subfolders.get("01 - Generated Videos") or drive_cfg["parentFolderId"]
+    subtitle_folder_id = subfolders.get("03 - Subtitles") or drive_cfg["parentFolderId"]
+
+    video_artifact = uploader.upload_file(
+        local_path=mp4_path,
+        parent_folder_id=video_folder_id,
+        subfolder_name="01 - Generated Videos",
+        mime_type="video/mp4",
+    )
+    subtitle_artifact = uploader.upload_file(
+        local_path=srt_path,
+        parent_folder_id=subtitle_folder_id,
+        subfolder_name="03 - Subtitles",
+        mime_type="application/x-subrip",
+    )
+
+    # Stage 7: Mark READY_FOR_REVIEW
+    return client.complete_job(
+        job_id=job_id,
+        video_ref=f"drive://{video_artifact['driveFileId']}",
+        subtitle_ref=f"drive://{subtitle_artifact['driveFileId']}",
+        quality_report=qc_report,
+        drive_artifacts=[video_artifact, subtitle_artifact],
+        script=script,
+        narration_provider_used=provider_used,
+    )
+
+
+def main() -> int:
+    app_url = os.environ.get("ULTRON_APP_URL", "").strip()
+    job_id = os.environ.get("ULTRON_JOB_ID", "").strip()
+    audience = os.environ.get("ULTRON_WORKER_OIDC_AUDIENCE", "ultron-cloud-worker").strip()
+    models_dir = Path(os.environ.get("ULTRON_MODELS_DIR", "./models"))
+    work_dir = Path(os.environ.get("ULTRON_WORK_DIR", "./work"))
+
+    if not app_url or not job_id:
+        print("ULTRON_APP_URL and ULTRON_JOB_ID must be set.", file=sys.stderr)
+        return 2
+
+    oidc = GitHubOidcTokenProvider(audience=audience)
+    client = UltronWorkerClient(base_url=app_url, oidc_provider=oidc)
+
+    try:
+        run_job(client=client, job_id=job_id, models_dir=models_dir, work_dir=work_dir)
+        return 0
+    except JobCancelledError:
+        try:
+            client.cancel_job(job_id)
+        except Exception:
+            pass
+        return 0
+    except Exception as exc:
+        try:
+            client.fail_job(
+                job_id=job_id,
+                error=str(exc),
+                failure_category="pipeline_error",
+                retry_eligible=True,
+            )
+        except Exception:
+            pass
+        print(f"Worker job {job_id} failed: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

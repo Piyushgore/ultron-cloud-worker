@@ -127,8 +127,8 @@ def run_job(
         narration_provider_used=provider_used,
     )
     qc_report = run_quality_check(mp4_path, srt_path)
-    if not qc_report.get("passed"):
-        raise RuntimeError(f"Quality control failed: {qc_report.get('issues')}")
+    if not qc_report.get("overallPassed"):
+        raise RuntimeError(f"Quality control failed: {qc_report.get('suggestedCorrections')}")
 
     # Stage 6: Upload artifacts to Google Drive
     _check_heartbeat(client, job_id)
@@ -147,7 +147,7 @@ def run_job(
 
     uploader = GoogleDriveUploader(access_token_getter=_fresh_drive_token)
     video_folder_id = subfolders.get("01 - Generated Videos") or drive_cfg["parentFolderId"]
-    subtitle_folder_id = subfolders.get("03 - Subtitles") or drive_cfg["parentFolderId"]
+    subtitle_folder_id = subfolders.get("05 - Subtitles") or drive_cfg["parentFolderId"]
 
     video_artifact = uploader.upload_file(
         local_path=mp4_path,
@@ -158,15 +158,15 @@ def run_job(
     subtitle_artifact = uploader.upload_file(
         local_path=srt_path,
         parent_folder_id=subtitle_folder_id,
-        subfolder_name="03 - Subtitles",
+        subfolder_name="05 - Subtitles",
         mime_type="application/x-subrip",
     )
 
     # Stage 7: Mark READY_FOR_REVIEW
     return client.complete_job(
         job_id=job_id,
-        video_ref=f"drive://{video_artifact['driveFileId']}",
-        subtitle_ref=f"drive://{subtitle_artifact['driveFileId']}",
+        video_ref=str(video_artifact["filename"]),
+        subtitle_ref=str(subtitle_artifact["filename"]),
         quality_report=qc_report,
         drive_artifacts=[video_artifact, subtitle_artifact],
         script=script,
@@ -202,7 +202,7 @@ def main() -> int:
             client.fail_job(
                 job_id=job_id,
                 error=str(exc),
-                failure_category="pipeline_error",
+                failure_category="render_error",
                 retry_eligible=True,
             )
         except Exception:

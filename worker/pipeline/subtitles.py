@@ -28,7 +28,14 @@ def generate_srt_subtitles(
 
     for idx, scene in enumerate(scenes):
         duration = scene_durations[idx] if idx < len(scene_durations) else 4.0
-        text = str(scene.get("narration") or scene.get("voiceover") or scene.get("text") or "").strip()
+        text = str(
+            scene.get("subtitleText")
+            or scene.get("narrationText")
+            or scene.get("narration")
+            or scene.get("voiceover")
+            or scene.get("text")
+            or ""
+        ).strip()
         if not text:
             cursor += duration
             continue

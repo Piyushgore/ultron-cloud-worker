@@ -166,13 +166,13 @@ class WorkerTests(unittest.TestCase):
                     "id": "job-ok",
                     "ideaTitle": "Architecture",
                     "presetSpec": {"width": 640, "height": 360, "fps": 24, "crf": 24, "maxThreads": 2},
-                    "script": {"scenes": [{"title": "S1", "narration": "Systems online."}]},
+                    "script": {"scenes": [{"title": "S1", "narrationText": "Systems online.", "subtitleText": "Systems online."}]},
                 },
                 "driveConfig": {
                     "parentFolderId": "root-folder",
                     "subfolders": {
                         "01 - Generated Videos": "vid-folder",
-                        "03 - Subtitles": "sub-folder",
+                        "05 - Subtitles": "sub-folder",
                     },
                 },
             }
@@ -188,30 +188,39 @@ class WorkerTests(unittest.TestCase):
             with (
                 patch("worker.main.synthesize_narration", return_value={
                     "wavPath": wav_file,
-                    "providerUsed": "kokoro",
+                    "providerUsed": "kokoro_local",
                     "sampleRate": 24000,
                     "sceneDurations": [2.5],
                     "totalDurationSec": 2.5,
                 }),
                 patch("worker.main.render_final_video", side_effect=fake_render),
                 patch("worker.main.run_quality_check", return_value={
-                    "passed": True,
-                    "hasVideoStream": True,
+                    "overallPassed": True,
+                    "checkedAt": "2026-12-15T00:00:00Z",
+                    "durationSeconds": 2.5,
+                    "width": 640,
+                    "height": 360,
+                    "fps": 24.0,
                     "hasAudioStream": True,
-                    "durationSec": 2.5,
-                    "sizeBytes": 1800,
-                    "hasSubtitles": True,
-                    "issues": [],
+                    "blackFrameDetected": False,
+                    "clippingDetected": False,
+                    "checks": [],
+                    "warnings": [],
+                    "suggestedCorrections": [],
                 }),
                 patch("worker.main.GoogleDriveUploader.upload_file", side_effect=[
                     {"filename": "job-ok.mp4", "driveFileId": "d-vid", "subfolder": "01 - Generated Videos", "sha256": "abc", "sizeBytes": 1800},
-                    {"filename": "job-ok.srt", "driveFileId": "d-srt", "subfolder": "03 - Subtitles", "sha256": "def", "sizeBytes": 40},
+                    {"filename": "job-ok.srt", "driveFileId": "d-srt", "subfolder": "05 - Subtitles", "sha256": "def", "sizeBytes": 40},
                 ]),
             ):
                 res = run_job(client, "job-ok", root / "models", root / "work")
 
             self.assertEqual(res["status"], "READY_FOR_REVIEW")
             client.complete_job.assert_called_once()
+            call_kwargs = client.complete_job.call_args.kwargs
+            self.assertEqual(call_kwargs["video_ref"], "job-ok.mp4")
+            self.assertEqual(call_kwargs["subtitle_ref"], "job-ok.srt")
+            self.assertEqual(call_kwargs["narration_provider_used"], "kokoro_local")
 
 
 if __name__ == "__main__":

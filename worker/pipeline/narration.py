@@ -135,22 +135,28 @@ def synthesize_narration(
     narration_wav = audio_dir / "narration.wav"
     tmp_wav = audio_dir / "_piper_tmp.wav"
 
-    provider_used = "kokoro"
+    provider_used = "kokoro_local"
     scene_audio = []
     scene_durations: List[float] = []
     sample_rate = SAMPLE_RATE
 
     for idx, scene in enumerate(scenes):
-        text = str(scene.get("narration") or scene.get("voiceover") or scene.get("text") or f"Scene {idx + 1}.")
+        text = str(
+            scene.get("narrationText")
+            or scene.get("narration")
+            or scene.get("voiceover")
+            or scene.get("text")
+            or f"Scene {idx + 1}."
+        )
         clauses = _split_clauses(text)
         if not clauses:
             clauses = [(f"Scene {idx + 1}.", SENTENCE_PAUSE_SEC)]
 
-        if provider_used == "kokoro":
+        if provider_used == "kokoro_local":
             try:
                 samples, sample_rate = _synthesize_with_kokoro(clauses, models_dir)
             except Exception:
-                provider_used = "piper"
+                provider_used = "piper_local"
                 samples, sample_rate = _synthesize_with_piper(clauses, models_dir, tmp_wav)
         else:
             samples, sample_rate = _synthesize_with_piper(clauses, models_dir, tmp_wav)

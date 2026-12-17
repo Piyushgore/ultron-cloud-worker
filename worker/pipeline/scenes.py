@@ -258,10 +258,15 @@ def generate_thumbnail(
     title: str,
     subtitle: str,
     output_path: Path,
-    width: int = 1280,
-    height: int = 720,
+    width: int = 720,
+    height: int = 1280,
+    aspect_ratio: str = "9:16",
 ) -> Path:
-    """Render a clean 1280x720 thumbnail draft for user review (never auto-approved)."""
+    """Render a clean vertical (9:16) or landscape (16:9) thumbnail draft for user review (never auto-approved)."""
+    if aspect_ratio == "16:9" and height > width:
+        width, height = 1280, 720
+    elif aspect_ratio == "9:16" and width > height:
+        width, height = 720, 1280
     output_path.parent.mkdir(parents=True, exist_ok=True)
     img = render_scene_frame(
         width=width,
@@ -272,7 +277,7 @@ def generate_thumbnail(
         visual_cue=subtitle,
         progress_t=0.45,
         template="particle_energy",
-        on_screen_text="ULTRON STUDIO DRAFT",
+        on_screen_text="ULTRON SHORTS DRAFT" if aspect_ratio == "9:16" else "ULTRON STUDIO DRAFT",
     )
     img.save(output_path, format="PNG")
     return output_path

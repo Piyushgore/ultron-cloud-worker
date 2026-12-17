@@ -65,7 +65,15 @@ def render_final_video(
         encoding="utf-8",
     )
 
-    mux_cmd = [
+    is_portrait = height > width
+    # Burn in readable centered/lower-safe captions for Shorts & landscape; fall back to stream copy if libass is unavailable
+    escaped_srt = subtitle_srt.as_posix().replace("\\", "\\\\").replace(":", "\\:")
+    force_style = (
+        "Alignment=2,MarginV=110,FontSize=18,PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,Outline=2,Shadow=1"
+        if is_portrait
+        else "Alignment=2,MarginV=40,FontSize=20,PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,Outline=2,Shadow=1"
+    )
+    burn_cmd = [
         "ffmpeg",
         "-y",
         "-threads",
@@ -78,8 +86,16 @@ def render_final_video(
         str(concat_list),
         "-i",
         str(narration_wav),
+        "-vf",
+        f"subtitles='{escaped_srt}':force_style='{force_style}'",
         "-c:v",
-        "copy",
+        "libx264",
+        "-preset",
+        "veryfast",
+        "-crf",
+        str(crf),
+        "-pix_fmt",
+        "yuv420p",
         "-c:a",
         "aac",
         "-b:a",
@@ -89,5 +105,32 @@ def render_final_video(
         "-shortest",
         str(output_mp4),
     ]
-    subprocess.run(mux_cmd, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        subprocess.run(burn_cmd, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    except subprocess.CalledProcessError:
+        mux_cmd = [
+            "ffmpeg",
+            "-y",
+            "-threads",
+            threads,
+            "-f",
+            "concat",
+            "-safe",
+            "0",
+            "-i",
+            str(concat_list),
+            "-i",
+            str(narration_wav),
+            "-c:v",
+            "copy",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "192k",
+            "-movflags",
+            "+faststart",
+            "-shortest",
+            str(output_mp4),
+        ]
+        subprocess.run(mux_cmd, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     return output_mp4

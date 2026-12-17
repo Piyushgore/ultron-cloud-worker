@@ -88,6 +88,7 @@ def run_quality_check(
     subtitle_path: Path,
     expected_scenes: int = 1,
     expected_language: str = "english",
+    expected_aspect_ratio: str = "9:16",
 ) -> Dict[str, Any]:
     """Inspect rendered MP4 + subtitles with ffprobe/ffmpeg and compute Phase D QualityReport."""
     if not video_path.is_file() or video_path.stat().st_size <= 0:
@@ -122,9 +123,17 @@ def run_quality_check(
     black_frames = _detect_black_frames(video_path) if has_video else True
     audio_anom = _detect_audio_anomalies(video_path) if has_audio else {"clipping": False, "unexpectedSilence": True}
 
+    aspect_ok = True
+    if width and height:
+        if expected_aspect_ratio == "9:16":
+            aspect_ok = height > width and width >= 480 and height >= 854
+        elif expected_aspect_ratio == "16:9":
+            aspect_ok = width > height and width >= 854 and height >= 480
+
     mandatory_ok = (
         has_video
         and has_audio
+        and aspect_ok
         and duration_sec > 0.5
         and size_bytes > 1024
         and not black_frames
@@ -136,6 +145,9 @@ def run_quality_check(
 
     score = 100
     score_reasons: List[str] = []
+    if not aspect_ok:
+        score -= 30
+        score_reasons.append(f"Aspect ratio/resolution mismatch for {expected_aspect_ratio}: got {width}x{height} (-30)")
     if not has_video:
         score -= 40
         score_reasons.append("Missing video stream (-40)")
@@ -162,6 +174,7 @@ def run_quality_check(
 
     checks: List[Dict[str, str]] = [
         {"name": "video_stream", "status": "pass" if has_video else "fail", "detail": f"{width}x{height} @ {fps}fps" if has_video else "Missing video stream"},
+        {"name": "aspect_ratio", "status": "pass" if aspect_ok else "fail", "detail": f"{expected_aspect_ratio} ({width}x{height})" if aspect_ok else f"Expected {expected_aspect_ratio}, got {width}x{height}"},
         {"name": "audio_stream", "status": "pass" if has_audio else "fail", "detail": "Audio stream present" if has_audio else "Missing audio stream"},
         {"name": "black_frames", "status": "pass" if not black_frames else "fail", "detail": "No black frames detected" if not black_frames else "Black frame sequence detected"},
         {"name": "audio_clipping", "status": "pass" if not audio_anom["clipping"] else "fail", "detail": "Peak within safe headroom" if not audio_anom["clipping"] else "Audio clipping detected"},

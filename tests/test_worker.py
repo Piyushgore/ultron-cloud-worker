@@ -156,8 +156,16 @@ class WorkerTests(unittest.TestCase):
             self.assertTrue((clips[0] / "frame_00.png").is_file())
             self.assertTrue((clips[0] / "frame_11.png").is_file())
 
-            thumb = generate_thumbnail("Test Title", "Hook line", work / "thumb.png")
+            thumb = generate_thumbnail("Test Title", "Hook line", work / "thumb.png", aspect_ratio="9:16")
             self.assertTrue(thumb.is_file())
+            from PIL import Image
+            with Image.open(thumb) as im:
+                self.assertEqual(im.size, (720, 1280))
+
+            # Verify 9:16 portrait scene frame size (480x854 preview)
+            clips_916 = generate_scene_clips(scenes[:1], [2.0], 480, 854, 30, work / "p916")
+            with Image.open(clips_916[0] / "frame_00.png") as im:
+                self.assertEqual(im.size, (480, 854))
 
     def test_run_job_cancelled_raises_and_stops_pipeline(self) -> None:
         client = MagicMock()

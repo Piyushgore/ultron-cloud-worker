@@ -49,10 +49,11 @@ def run_job(
         }
     ]
 
+    aspect_ratio = str(job.get("aspectRatio") or "9:16")
     preset_spec = job.get("presetSpec") or {}
-    width = int(preset_spec.get("width") or 1280)
-    height = int(preset_spec.get("height") or 720)
-    fps = int(preset_spec.get("fps") or 24)
+    width = int(preset_spec.get("width") or (480 if aspect_ratio == "9:16" else 854))
+    height = int(preset_spec.get("height") or (854 if aspect_ratio == "9:16" else 480))
+    fps = int(preset_spec.get("fps") or 30)
     crf = int(preset_spec.get("crf") or 24)
     max_threads = int(preset_spec.get("maxThreads") or 2)
 
@@ -101,6 +102,7 @@ def run_job(
         title=str(job.get("ideaTitle") or "ULTRON Draft"),
         subtitle=str(script.get("hook") or ""),
         output_path=job_work_dir / f"{job_id}-thumb.png",
+        aspect_ratio=aspect_ratio,
     )
 
     # Stage 3: Subtitles
@@ -147,6 +149,7 @@ def run_job(
         srt_path,
         expected_scenes=len(scenes),
         expected_language=str(lang_cfg.get("narrationLanguage") or "english"),
+        expected_aspect_ratio=aspect_ratio,
     )
     if not qc_report.get("overallPassed"):
         raise RuntimeError(f"Quality control failed: {qc_report.get('suggestedCorrections')}")

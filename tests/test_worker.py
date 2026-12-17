@@ -12,7 +12,8 @@ from unittest.mock import MagicMock, patch
 from worker.auth.oidc import GitHubOidcTokenProvider, OidcTokenError
 from worker.client.ultron_api import UltronApiError, UltronWorkerClient
 from worker.main import JobCancelledError, run_job
-from worker.pipeline.scenes import generate_scene_clips
+from worker.pipeline.qc import validate_srt_file
+from worker.pipeline.scenes import generate_scene_clips, generate_thumbnail
 from worker.pipeline.subtitles import generate_srt_subtitles
 from worker.storage.drive_uploader import DriveUploadError, GoogleDriveUploader
 
@@ -124,18 +125,39 @@ class WorkerTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp)
             scenes = [
-                {"title": "Intro", "visualDescription": "HUD grid", "narration": "Welcome to ULTRON."},
-                {"title": "Core", "visualDescription": "Node graph", "narration": "Systems are nominal."},
+                {
+                    "title": "प्रारंभिक हुक",
+                    "visualDescription": "HUD grid",
+                    "narrationText": "ULTRON में आपका स्वागत है।",
+                    "subtitleText": "ULTRON में आपका स्वागत है।",
+                    "animationTemplate": "particle_energy",
+                    "onScreenText": "हिंदी परीक्षण",
+                },
+                {
+                    "title": "Core",
+                    "visualDescription": "Node graph",
+                    "narrationText": "Systems are nominal.",
+                    "subtitleText": "Systems are nominal.",
+                    "animationTemplate": "moving_timeline",
+                },
             ]
             srt_path = work / "test.srt"
             generate_srt_subtitles(scenes, [2.0, 3.0], srt_path)
             content = srt_path.read_text(encoding="utf-8")
             self.assertIn("00:00:00,000 --> 00:00:01,900", content)
-            self.assertIn("00:00:02,000 --> 00:00:04,900", content)
+            self.assertIn("ULTRON में आपका स्वागत है।", content)
+            srt_validation = validate_srt_file(srt_path)
+            self.assertTrue(srt_validation["valid"])
+            self.assertTrue(srt_validation["unicodeValid"])
+            self.assertEqual(srt_validation["cueCount"], 2)
 
             clips = generate_scene_clips(scenes, [2.0, 3.0], 640, 360, 24, work)
             self.assertEqual(len(clips), 2)
             self.assertTrue((clips[0] / "frame_00.png").is_file())
+            self.assertTrue((clips[0] / "frame_11.png").is_file())
+
+            thumb = generate_thumbnail("Test Title", "Hook line", work / "thumb.png")
+            self.assertTrue(thumb.is_file())
 
     def test_run_job_cancelled_raises_and_stops_pipeline(self) -> None:
         client = MagicMock()
@@ -168,11 +190,12 @@ class WorkerTests(unittest.TestCase):
                     "presetSpec": {"width": 640, "height": 360, "fps": 24, "crf": 24, "maxThreads": 2},
                     "script": {"scenes": [{"title": "S1", "narrationText": "Systems online.", "subtitleText": "Systems online."}]},
                 },
-                "driveConfig": {
+                    "driveConfig": {
                     "parentFolderId": "root-folder",
                     "subfolders": {
                         "01 - Generated Videos": "vid-folder",
                         "05 - Subtitles": "sub-folder",
+                        "06 - Assets": "assets-folder",
                     },
                 },
             }
@@ -193,9 +216,12 @@ class WorkerTests(unittest.TestCase):
                     "sceneDurations": [2.5],
                     "totalDurationSec": 2.5,
                 }),
+                patch("worker.main.apply_sound_design_mix", return_value={"mixed": True, "clipped": False}),
                 patch("worker.main.render_final_video", side_effect=fake_render),
                 patch("worker.main.run_quality_check", return_value={
                     "overallPassed": True,
+                    "qualityScore": 98,
+                    "scoreReasons": ["All checks passed"],
                     "checkedAt": "2026-12-15T00:00:00Z",
                     "durationSeconds": 2.5,
                     "width": 640,
@@ -211,6 +237,7 @@ class WorkerTests(unittest.TestCase):
                 patch("worker.main.GoogleDriveUploader.upload_file", side_effect=[
                     {"filename": "job-ok.mp4", "driveFileId": "d-vid", "subfolder": "01 - Generated Videos", "sha256": "abc", "sizeBytes": 1800},
                     {"filename": "job-ok.srt", "driveFileId": "d-srt", "subfolder": "05 - Subtitles", "sha256": "def", "sizeBytes": 40},
+                    {"filename": "job-ok-thumb.png", "driveFileId": "d-thm", "subfolder": "06 - Assets", "sha256": "ghi", "sizeBytes": 900},
                 ]),
             ):
                 res = run_job(client, "job-ok", root / "models", root / "work")

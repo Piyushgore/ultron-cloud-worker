@@ -12,7 +12,8 @@ from worker.client.ultron_api import UltronWorkerClient
 from worker.pipeline.narration import synthesize_narration
 from worker.pipeline.qc import run_quality_check
 from worker.pipeline.render import render_final_video
-from worker.pipeline.scenes import generate_scene_clips
+from worker.pipeline.scenes import generate_scene_clips, generate_thumbnail
+from worker.pipeline.sound_design import apply_sound_design_mix
 from worker.pipeline.subtitles import generate_srt_subtitles
 from worker.storage.drive_uploader import GoogleDriveUploader
 
@@ -69,13 +70,22 @@ def run_job(
     narration_res = synthesize_narration(scenes, models_dir=models_dir, work_dir=job_work_dir)
     provider_used = str(narration_res["providerUsed"])
 
-    # Stage 2: Scene frames
+    # Stage 1b: Procedural Sound Design Mix (ducking + normalization)
+    mixed_wav_path = job_work_dir / "audio" / "narration_mixed.wav"
+    apply_sound_design_mix(
+        narration_wav=narration_res["wavPath"],
+        scene_durations=narration_res["sceneDurations"],
+        sound_plan=job.get("soundDesignPlan"),
+        output_wav=mixed_wav_path,
+    )
+
+    # Stage 2: Scene frames + thumbnail draft
     _check_heartbeat(client, job_id)
     client.update_progress(
         job_id,
         status="ASSET_GENERATION",
         progress_pct=55,
-        current_stage_label="Generating procedural 3D/HUD scene frames",
+        current_stage_label="Generating procedural animated scene frames",
         last_successful_stage="NARRATION",
         narration_provider_used=provider_used,
     )
@@ -86,6 +96,11 @@ def run_job(
         height=height,
         fps=fps,
         work_dir=job_work_dir,
+    )
+    thumb_path = generate_thumbnail(
+        title=str(job.get("ideaTitle") or "ULTRON Draft"),
+        subtitle=str(script.get("hook") or ""),
+        output_path=job_work_dir / f"{job_id}-thumb.png",
     )
 
     # Stage 3: Subtitles
@@ -106,7 +121,7 @@ def run_job(
     render_final_video(
         scene_dirs=scene_dirs,
         scene_durations=narration_res["sceneDurations"],
-        narration_wav=narration_res["wavPath"],
+        narration_wav=mixed_wav_path,
         subtitle_srt=srt_path,
         output_mp4=mp4_path,
         width=width,
@@ -122,11 +137,17 @@ def run_job(
         job_id,
         status="QUALITY_CHECK",
         progress_pct=88,
-        current_stage_label="Verifying video & audio streams",
+        current_stage_label="Verifying video, audio, and Unicode subtitle QC",
         last_successful_stage="RENDERING",
         narration_provider_used=provider_used,
     )
-    qc_report = run_quality_check(mp4_path, srt_path)
+    lang_cfg = job.get("languageStrategy") or {}
+    qc_report = run_quality_check(
+        mp4_path,
+        srt_path,
+        expected_scenes=len(scenes),
+        expected_language=str(lang_cfg.get("narrationLanguage") or "english"),
+    )
     if not qc_report.get("overallPassed"):
         raise RuntimeError(f"Quality control failed: {qc_report.get('suggestedCorrections')}")
 
@@ -148,6 +169,7 @@ def run_job(
     uploader = GoogleDriveUploader(access_token_getter=_fresh_drive_token)
     video_folder_id = subfolders.get("01 - Generated Videos") or drive_cfg["parentFolderId"]
     subtitle_folder_id = subfolders.get("05 - Subtitles") or drive_cfg["parentFolderId"]
+    assets_folder_id = subfolders.get("06 - Assets") or drive_cfg["parentFolderId"]
 
     video_artifact = uploader.upload_file(
         local_path=mp4_path,
@@ -161,6 +183,12 @@ def run_job(
         subfolder_name="05 - Subtitles",
         mime_type="application/x-subrip",
     )
+    thumb_artifact = uploader.upload_file(
+        local_path=thumb_path,
+        parent_folder_id=assets_folder_id,
+        subfolder_name="06 - Assets",
+        mime_type="image/png",
+    )
 
     # Stage 7: Mark READY_FOR_REVIEW
     return client.complete_job(
@@ -168,7 +196,7 @@ def run_job(
         video_ref=str(video_artifact["filename"]),
         subtitle_ref=str(subtitle_artifact["filename"]),
         quality_report=qc_report,
-        drive_artifacts=[video_artifact, subtitle_artifact],
+        drive_artifacts=[video_artifact, subtitle_artifact, thumb_artifact],
         script=script,
         narration_provider_used=provider_used,
     )

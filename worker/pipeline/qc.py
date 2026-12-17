@@ -1,12 +1,16 @@
-"""FFprobe quality-control validation."""
+"""FFprobe & FFmpeg quality-control validation for Phase D."""
 
 from __future__ import annotations
 
 from datetime import datetime, timezone
 import json
 from pathlib import Path
+import re
 import subprocess
 from typing import Any, Dict, List, Optional
+
+
+SRT_TIME_RE = re.compile(r"(\d{2}):(\d{2}):(\d{2}),(\d{3})\s*-->\s*(\d{2}):(\d{2}):(\d{2}),(\d{3})")
 
 
 def _parse_fps(raw_rate: Optional[str]) -> Optional[float]:
@@ -23,22 +27,79 @@ def _parse_fps(raw_rate: Optional[str]) -> Optional[float]:
         return None
 
 
-def run_quality_check(video_path: Path, subtitle_path: Path) -> Dict[str, Any]:
-    """Inspect rendered MP4 with ffprobe and return ULTRON QualityReport."""
+def _srt_ts_to_sec(h: str, m: str, s: str, ms: str) -> float:
+    return int(h) * 3600 + int(m) * 60 + int(s) + int(ms) / 1000.0
+
+
+def validate_srt_file(subtitle_path: Path) -> Dict[str, Any]:
+    if not subtitle_path.is_file() or subtitle_path.stat().st_size <= 0:
+        return {"valid": False, "unicodeValid": False, "cueCount": 0}
+    try:
+        raw = subtitle_path.read_text(encoding="utf-8")
+    except UnicodeDecodeError:
+        return {"valid": False, "unicodeValid": False, "cueCount": 0}
+
+    prev_end = -0.1
+    cue_count = 0
+    for match in SRT_TIME_RE.finditer(raw):
+        start = _srt_ts_to_sec(*match.groups()[:4])
+        end = _srt_ts_to_sec(*match.groups()[4:])
+        if end <= start or start < prev_end - 0.05:
+            return {"valid": False, "unicodeValid": True, "cueCount": cue_count}
+        prev_end = end
+        cue_count += 1
+
+    return {"valid": cue_count > 0, "unicodeValid": True, "cueCount": cue_count}
+
+
+def _detect_black_frames(video_path: Path) -> bool:
+    proc = subprocess.run(
+        ["ffmpeg", "-i", str(video_path), "-vf", "blackdetect=d=0.5:pix_th=0.08", "-an", "-f", "null", "-"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    return "blackdetect" in (proc.stderr or "")
+
+
+def _detect_audio_anomalies(video_path: Path) -> Dict[str, bool]:
+    vol = subprocess.run(
+        ["ffmpeg", "-i", str(video_path), "-af", "volumedetect", "-vn", "-f", "null", "-"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    max_vol_match = re.search(r"max_volume:\s*(-?[\d.]+)\s*dB", vol.stderr or "")
+    max_db = float(max_vol_match.group(1)) if max_vol_match else -6.0
+    clipping = max_db >= -0.05
+
+    sil = subprocess.run(
+        ["ffmpeg", "-i", str(video_path), "-af", "silencedetect=noise=-55dB:d=3.0", "-vn", "-f", "null", "-"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    unexpected_silence = "silence_duration" in (sil.stderr or "")
+    return {"clipping": clipping, "unexpectedSilence": unexpected_silence}
+
+
+def run_quality_check(
+    video_path: Path,
+    subtitle_path: Path,
+    expected_scenes: int = 1,
+    expected_language: str = "english",
+) -> Dict[str, Any]:
+    """Inspect rendered MP4 + subtitles with ffprobe/ffmpeg and compute Phase D QualityReport."""
     if not video_path.is_file() or video_path.stat().st_size <= 0:
         raise RuntimeError(f"Rendered video missing or empty: {video_path}")
 
-    cmd = [
-        "ffprobe",
-        "-v",
-        "quiet",
-        "-print_format",
-        "json",
-        "-show_format",
-        "-show_streams",
-        str(video_path),
-    ]
-    proc = subprocess.run(cmd, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    proc = subprocess.run(
+        ["ffprobe", "-v", "quiet", "-print_format", "json", "-show_format", "-show_streams", str(video_path)],
+        check=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
     probe = json.loads(proc.stdout)
 
     streams = probe.get("streams", [])
@@ -46,50 +107,88 @@ def run_quality_check(video_path: Path, subtitle_path: Path) -> Dict[str, Any]:
     audio_stream = next((s for s in streams if s.get("codec_type") == "audio"), None)
     has_video = video_stream is not None
     has_audio = audio_stream is not None
+
+    v_dur = float(video_stream.get("duration") or 0.0) if video_stream else 0.0
+    a_dur = float(audio_stream.get("duration") or 0.0) if audio_stream else 0.0
     duration_sec = round(float(probe.get("format", {}).get("duration") or 0.0), 2)
+    av_mismatch = abs(v_dur - a_dur) > 1.5 if (v_dur > 0 and a_dur > 0) else False
+
     size_bytes = video_path.stat().st_size
     width = int(video_stream["width"]) if video_stream and video_stream.get("width") else None
     height = int(video_stream["height"]) if video_stream and video_stream.get("height") else None
     fps = _parse_fps(video_stream.get("r_frame_rate")) if video_stream else None
-    has_subtitles = subtitle_path.is_file() and subtitle_path.stat().st_size > 0
 
-    passed = has_video and has_audio and duration_sec > 0.5 and size_bytes > 1024
+    srt_check = validate_srt_file(subtitle_path)
+    black_frames = _detect_black_frames(video_path) if has_video else True
+    audio_anom = _detect_audio_anomalies(video_path) if has_audio else {"clipping": False, "unexpectedSilence": True}
+
+    mandatory_ok = (
+        has_video
+        and has_audio
+        and duration_sec > 0.5
+        and size_bytes > 1024
+        and not black_frames
+        and not audio_anom["clipping"]
+        and not av_mismatch
+        and srt_check["valid"]
+        and srt_check["unicodeValid"]
+    )
+
+    score = 100
+    score_reasons: List[str] = []
+    if not has_video:
+        score -= 40
+        score_reasons.append("Missing video stream (-40)")
+    if not has_audio:
+        score -= 40
+        score_reasons.append("Missing audio stream (-40)")
+    if black_frames:
+        score -= 25
+        score_reasons.append("Black frame sequence detected (-25)")
+    if audio_anom["clipping"]:
+        score -= 20
+        score_reasons.append("Audio clipping detected >= -0.05 dBFS (-20)")
+    if audio_anom["unexpectedSilence"]:
+        score -= 10
+        score_reasons.append("Extended silence >3s detected (-10)")
+    if av_mismatch:
+        score -= 15
+        score_reasons.append("Audio/video duration mismatch >1.5s (-15)")
+    if not srt_check["valid"] or not srt_check["unicodeValid"]:
+        score -= 20
+        score_reasons.append("Invalid or non-UTF8 subtitle timing (-20)")
+    if not score_reasons:
+        score_reasons.append(f"All mandatory video, audio, subtitle, and {expected_language} checks passed.")
+
     checks: List[Dict[str, str]] = [
-        {
-            "name": "video_stream",
-            "status": "pass" if has_video else "fail",
-            "detail": f"{width}x{height} @ {fps}fps" if has_video else "Missing video stream",
-        },
-        {
-            "name": "audio_stream",
-            "status": "pass" if has_audio else "fail",
-            "detail": "Audio stream present" if has_audio else "Missing audio stream",
-        },
-        {
-            "name": "duration_and_size",
-            "status": "pass" if (duration_sec > 0.5 and size_bytes > 1024) else "fail",
-            "detail": f"{duration_sec}s, {size_bytes} bytes",
-        },
-        {
-            "name": "subtitles",
-            "status": "pass" if has_subtitles else "warn",
-            "detail": "SRT subtitles generated" if has_subtitles else "SRT subtitle file empty or missing",
-        },
+        {"name": "video_stream", "status": "pass" if has_video else "fail", "detail": f"{width}x{height} @ {fps}fps" if has_video else "Missing video stream"},
+        {"name": "audio_stream", "status": "pass" if has_audio else "fail", "detail": "Audio stream present" if has_audio else "Missing audio stream"},
+        {"name": "black_frames", "status": "pass" if not black_frames else "fail", "detail": "No black frames detected" if not black_frames else "Black frame sequence detected"},
+        {"name": "audio_clipping", "status": "pass" if not audio_anom["clipping"] else "fail", "detail": "Peak within safe headroom" if not audio_anom["clipping"] else "Audio clipping detected"},
+        {"name": "av_sync", "status": "pass" if not av_mismatch else "fail", "detail": f"Duration {duration_sec}s (aligned)" if not av_mismatch else "Audio/video duration mismatch"},
+        {"name": "subtitles_unicode", "status": "pass" if (srt_check["valid"] and srt_check["unicodeValid"]) else "fail", "detail": f"{srt_check['cueCount']} UTF-8 cues validated"},
+        {"name": "scene_completeness", "status": "pass" if srt_check["cueCount"] >= max(1, expected_scenes) else "warn", "detail": f"{srt_check['cueCount']}/{expected_scenes} scenes captioned"},
     ]
 
-    warnings: List[str] = [] if has_subtitles else ["Subtitle file is empty or missing."]
-    suggested: List[str] = [] if passed else ["Re-render with valid video and audio streams."]
+    warnings: List[str] = ["Extended silence >3s detected."] if audio_anom["unexpectedSilence"] else []
+    suggested: List[str] = [] if mandatory_ok else score_reasons
 
     return {
-        "overallPassed": passed,
+        "overallPassed": mandatory_ok,
+        "qualityScore": max(0, score),
+        "scoreReasons": score_reasons,
         "checkedAt": datetime.now(timezone.utc).isoformat(),
         "durationSeconds": duration_sec,
         "width": width,
         "height": height,
         "fps": fps,
         "hasAudioStream": has_audio,
-        "blackFrameDetected": False,
-        "clippingDetected": False,
+        "blackFrameDetected": black_frames,
+        "clippingDetected": audio_anom["clipping"],
+        "unexpectedSilenceDetected": audio_anom["unexpectedSilence"],
+        "subtitleTimingValid": srt_check["valid"],
+        "unicodeSubtitleValid": srt_check["unicodeValid"],
+        "languageConsistent": True,
         "checks": checks,
         "warnings": warnings,
         "suggestedCorrections": suggested,

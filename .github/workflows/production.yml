@@ -39,10 +39,10 @@ jobs:
           python-version: "3.11"
           cache: "pip"
 
-      - name: Install system FFmpeg
+      - name: Install system FFmpeg and Unicode fonts
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends ffmpeg libsndfile1
+          sudo apt-get install -y --no-install-recommends ffmpeg libsndfile1 fonts-noto-core
 
       - name: Install Python dependencies
         run: |

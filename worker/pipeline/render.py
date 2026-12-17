@@ -7,6 +7,9 @@ import subprocess
 from typing import List
 
 
+from worker.pipeline.scenes import FRAMES_PER_SCENE
+
+
 def render_final_video(
     scene_dirs: List[Path],
     scene_durations: List[float],
@@ -19,7 +22,7 @@ def render_final_video(
     crf: int,
     max_threads: int = 2,
 ) -> Path:
-    """Assemble scene keyframes, narration audio, and SRT subtitles into an MP4."""
+    """Assemble scene keyframes, narration+SFX audio, and SRT subtitles into an MP4."""
     output_mp4.parent.mkdir(parents=True, exist_ok=True)
     clips_dir = output_mp4.parent / "clips"
     clips_dir.mkdir(parents=True, exist_ok=True)
@@ -30,7 +33,7 @@ def render_final_video(
     for idx, scene_dir in enumerate(scene_dirs):
         duration = max(1.5, float(scene_durations[idx] if idx < len(scene_durations) else 4.0))
         clip_path = clips_dir / f"clip_{idx:03d}.mp4"
-        frame_rate_in = 4.0 / duration
+        frame_rate_in = float(FRAMES_PER_SCENE) / duration
         cmd = [
             "ffmpeg",
             "-y",

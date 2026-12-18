@@ -24,10 +24,7 @@ jobs:
       ULTRON_APP_URL: ${{ vars.ULTRON_APP_URL }}
       ULTRON_WORKER_OIDC_AUDIENCE: ${{ vars.ULTRON_WORKER_OIDC_AUDIENCE || 'ultron-cloud-worker' }}
       ULTRON_JOB_ID: ${{ inputs.job_id }}
-      ULTRON_MODELS_DIR: ${{ github.workspace }}/models
       ULTRON_WORK_DIR: ${{ github.workspace }}/work
-      OMP_NUM_THREADS: "2"
-      ORT_NUM_THREADS: "2"
 
     steps:
       - name: Checkout worker
@@ -48,12 +45,6 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt
-
-      - name: Cache voice models
-        uses: actions/cache@v4
-        with:
-          path: ${{ github.workspace }}/models
-          key: ultron-voice-models-v1-${{ runner.os }}
 
       - name: Run production pipeline
         run: |

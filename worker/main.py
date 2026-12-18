@@ -9,7 +9,7 @@ from typing import Any, Dict, List
 
 from worker.auth.oidc import GitHubOidcTokenProvider
 from worker.client.ultron_api import UltronWorkerClient
-from worker.pipeline.narration import synthesize_narration
+from worker.pipeline.narration import NarrationPausedError, synthesize_narration
 from worker.pipeline.qc import run_quality_check
 from worker.pipeline.render import render_final_video
 from worker.pipeline.scenes import generate_scene_clips, generate_thumbnail
@@ -51,24 +51,29 @@ def run_job(
 
     aspect_ratio = str(job.get("aspectRatio") or "9:16")
     preset_spec = job.get("presetSpec") or {}
-    width = int(preset_spec.get("width") or (480 if aspect_ratio == "9:16" else 854))
-    height = int(preset_spec.get("height") or (854 if aspect_ratio == "9:16" else 480))
+    width = int(preset_spec.get("width") or (1080 if aspect_ratio == "9:16" else 1920))
+    height = int(preset_spec.get("height") or (1920 if aspect_ratio == "9:16" else 1080))
     fps = int(preset_spec.get("fps") or 30)
-    crf = int(preset_spec.get("crf") or 24)
+    crf = int(preset_spec.get("crf") or 22)
     max_threads = int(preset_spec.get("maxThreads") or 2)
 
     job_work_dir = work_dir / job_id
     job_work_dir.mkdir(parents=True, exist_ok=True)
 
-    # Stage 1: Narration
+    # Stage 1: Exclusive ElevenLabs Narration (no Kokoro/Piper fallback)
     _check_heartbeat(client, job_id)
     client.update_progress(
         job_id,
         status="NARRATION",
         progress_pct=35,
-        current_stage_label="Synthesizing Kokoro voice narration",
+        current_stage_label="Synthesizing ElevenLabs Hindi/multilingual narration",
     )
-    narration_res = synthesize_narration(scenes, models_dir=models_dir, work_dir=job_work_dir)
+    narration_res = synthesize_narration(
+        scenes,
+        client=client,
+        job_id=job_id,
+        work_dir=job_work_dir,
+    )
     provider_used = str(narration_res["providerUsed"])
 
     # Stage 1b: Procedural Sound Design Mix (ducking + normalization)
@@ -150,6 +155,9 @@ def run_job(
         expected_scenes=len(scenes),
         expected_language=str(lang_cfg.get("narrationLanguage") or "english"),
         expected_aspect_ratio=aspect_ratio,
+        expected_width=width,
+        expected_height=height,
+        expected_fps=fps,
     )
     if not qc_report.get("overallPassed"):
         raise RuntimeError(f"Quality control failed: {qc_report.get('suggestedCorrections')}")
@@ -227,6 +235,19 @@ def main() -> int:
             client.cancel_job(job_id)
         except Exception:
             pass
+        return 0
+    except NarrationPausedError as exc:
+        try:
+            client.fail_job(
+                job_id=job_id,
+                error=str(exc),
+                failure_category="narration_error",
+                retry_eligible=True,
+                pause_job=True,
+            )
+        except Exception:
+            pass
+        print(f"Worker job {job_id} paused: {exc}", file=sys.stderr)
         return 0
     except Exception as exc:
         try:

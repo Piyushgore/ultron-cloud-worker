@@ -12,6 +12,7 @@ from unittest.mock import MagicMock, patch
 from worker.auth.oidc import GitHubOidcTokenProvider, OidcTokenError
 from worker.client.ultron_api import UltronApiError, UltronWorkerClient
 from worker.main import JobCancelledError, run_job
+from worker.pipeline.narration import NarrationPausedError, synthesize_narration
 from worker.pipeline.qc import validate_srt_file
 from worker.pipeline.scenes import generate_scene_clips, generate_thumbnail
 from worker.pipeline.subtitles import generate_srt_subtitles
@@ -151,21 +152,33 @@ class WorkerTests(unittest.TestCase):
             self.assertTrue(srt_validation["unicodeValid"])
             self.assertEqual(srt_validation["cueCount"], 2)
 
-            clips = generate_scene_clips(scenes, [2.0, 3.0], 640, 360, 24, work)
+            clips = generate_scene_clips(scenes, [2.0, 3.0], 640, 360, 30, work)
             self.assertEqual(len(clips), 2)
             self.assertTrue((clips[0] / "frame_00.png").is_file())
-            self.assertTrue((clips[0] / "frame_11.png").is_file())
+            self.assertTrue((clips[0] / "frame_23.png").is_file())
 
             thumb = generate_thumbnail("Test Title", "Hook line", work / "thumb.png", aspect_ratio="9:16")
             self.assertTrue(thumb.is_file())
             from PIL import Image
             with Image.open(thumb) as im:
-                self.assertEqual(im.size, (720, 1280))
+                self.assertEqual(im.size, (1080, 1920))
 
-            # Verify 9:16 portrait scene frame size (480x854 preview)
-            clips_916 = generate_scene_clips(scenes[:1], [2.0], 480, 854, 30, work / "p916")
+            # Verify 9:16 portrait scene frame size (1080x1920 final)
+            clips_916 = generate_scene_clips(scenes[:1], [2.0], 1080, 1920, 30, work / "p916")
             with Image.open(clips_916[0] / "frame_00.png") as im:
-                self.assertEqual(im.size, (480, 854))
+                self.assertEqual(im.size, (1080, 1920))
+
+    def test_narration_pauses_on_elevenlabs_failure_without_fallback(self) -> None:
+        client = MagicMock()
+        client.synthesize_narration.side_effect = RuntimeError("429 quota exceeded")
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(NarrationPausedError):
+                synthesize_narration(
+                    scenes=[{"narrationText": "रात के तीन बजे"}],
+                    client=client,
+                    job_id="job-pause",
+                    work_dir=Path(tmp),
+                )
 
     def test_run_job_cancelled_raises_and_stops_pipeline(self) -> None:
         client = MagicMock()
@@ -195,7 +208,8 @@ class WorkerTests(unittest.TestCase):
                 "job": {
                     "id": "job-ok",
                     "ideaTitle": "Architecture",
-                    "presetSpec": {"width": 640, "height": 360, "fps": 24, "crf": 24, "maxThreads": 2},
+                    "aspectRatio": "9:16",
+                    "presetSpec": {"width": 1080, "height": 1920, "fps": 30, "crf": 22, "maxThreads": 2},
                     "script": {"scenes": [{"title": "S1", "narrationText": "Systems online.", "subtitleText": "Systems online."}]},
                 },
                     "driveConfig": {
@@ -219,7 +233,7 @@ class WorkerTests(unittest.TestCase):
             with (
                 patch("worker.main.synthesize_narration", return_value={
                     "wavPath": wav_file,
-                    "providerUsed": "kokoro_local",
+                    "providerUsed": "elevenlabs",
                     "sampleRate": 24000,
                     "sceneDurations": [2.5],
                     "totalDurationSec": 2.5,
@@ -232,9 +246,9 @@ class WorkerTests(unittest.TestCase):
                     "scoreReasons": ["All checks passed"],
                     "checkedAt": "2026-12-15T00:00:00Z",
                     "durationSeconds": 2.5,
-                    "width": 640,
-                    "height": 360,
-                    "fps": 24.0,
+                    "width": 1080,
+                    "height": 1920,
+                    "fps": 30.0,
                     "hasAudioStream": True,
                     "blackFrameDetected": False,
                     "clippingDetected": False,
@@ -255,7 +269,7 @@ class WorkerTests(unittest.TestCase):
             call_kwargs = client.complete_job.call_args.kwargs
             self.assertEqual(call_kwargs["video_ref"], "job-ok.mp4")
             self.assertEqual(call_kwargs["subtitle_ref"], "job-ok.srt")
-            self.assertEqual(call_kwargs["narration_provider_used"], "kokoro_local")
+            self.assertEqual(call_kwargs["narration_provider_used"], "elevenlabs")
 
 
 if __name__ == "__main__":

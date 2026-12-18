@@ -89,6 +89,9 @@ def run_quality_check(
     expected_scenes: int = 1,
     expected_language: str = "english",
     expected_aspect_ratio: str = "9:16",
+    expected_width: int = 1080,
+    expected_height: int = 1920,
+    expected_fps: int = 30,
 ) -> Dict[str, Any]:
     """Inspect rendered MP4 + subtitles with ffprobe/ffmpeg and compute Phase D QualityReport."""
     if not video_path.is_file() or video_path.stat().st_size <= 0:
@@ -123,17 +126,21 @@ def run_quality_check(
     black_frames = _detect_black_frames(video_path) if has_video else True
     audio_anom = _detect_audio_anomalies(video_path) if has_audio else {"clipping": False, "unexpectedSilence": True}
 
-    aspect_ok = True
+    aspect_ok = False
+    fps_ok = True
     if width and height:
         if expected_aspect_ratio == "9:16":
-            aspect_ok = height > width and width >= 480 and height >= 854
+            aspect_ok = height > width and width >= expected_width and height >= expected_height
         elif expected_aspect_ratio == "16:9":
             aspect_ok = width > height and width >= 854 and height >= 480
+    if fps is not None and expected_fps >= 30:
+        fps_ok = fps >= 29.0
 
     mandatory_ok = (
         has_video
         and has_audio
         and aspect_ok
+        and fps_ok
         and duration_sec > 0.5
         and size_bytes > 1024
         and not black_frames
@@ -147,7 +154,10 @@ def run_quality_check(
     score_reasons: List[str] = []
     if not aspect_ok:
         score -= 30
-        score_reasons.append(f"Aspect ratio/resolution mismatch for {expected_aspect_ratio}: got {width}x{height} (-30)")
+        score_reasons.append(f"Aspect ratio/resolution mismatch for {expected_aspect_ratio} ({expected_width}x{expected_height}): got {width}x{height} (-30)")
+    if not fps_ok:
+        score -= 20
+        score_reasons.append(f"FPS below target {expected_fps}: got {fps} (-20)")
     if not has_video:
         score -= 40
         score_reasons.append("Missing video stream (-40)")

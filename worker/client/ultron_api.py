@@ -104,6 +104,14 @@ class UltronWorkerClient:
     def get_drive_token(self, job_id: str) -> Dict[str, Any]:
         return self._post("/api/youtube-studio/worker/drive-token", {"jobId": job_id})
 
+    def synthesize_narration(
+        self, job_id: str, scene_index: int, text: str
+    ) -> Dict[str, Any]:
+        return self._post(
+            "/api/youtube-studio/worker/narrate",
+            {"jobId": job_id, "sceneIndex": scene_index, "text": text},
+        )
+
     def complete_job(
         self,
         job_id: str,
@@ -131,8 +139,9 @@ class UltronWorkerClient:
         self,
         job_id: str,
         error: str,
-        failure_category: str = "worker_error",
+        failure_category: str = "render_error",
         retry_eligible: bool = True,
+        pause_job: bool = False,
     ) -> Dict[str, Any]:
         return self._post(
             "/api/youtube-studio/worker/fail",
@@ -141,6 +150,7 @@ class UltronWorkerClient:
                 "error": error[:1500],
                 "failureCategory": failure_category,
                 "retryEligible": retry_eligible,
+                "pauseJob": pause_job,
             },
         )
 

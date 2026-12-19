@@ -69,9 +69,9 @@ def render_final_video(
     # Burn in readable centered/lower-safe captions for Shorts & landscape; fall back to stream copy if libass is unavailable
     escaped_srt = subtitle_srt.as_posix().replace("\\", "\\\\").replace(":", "\\:")
     force_style = (
-        "Alignment=2,MarginV=110,FontSize=18,PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,Outline=2,Shadow=1"
+        "Alignment=2,MarginV=45,FontSize=14,FontName=Noto Sans Devanagari,PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,Outline=2,Shadow=1"
         if is_portrait
-        else "Alignment=2,MarginV=40,FontSize=20,PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,Outline=2,Shadow=1"
+        else "Alignment=2,MarginV=24,FontSize=16,FontName=Noto Sans Devanagari,PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,Outline=2,Shadow=1"
     )
     burn_cmd = [
         "ffmpeg",

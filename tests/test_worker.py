@@ -489,6 +489,108 @@ class WorkerTests(unittest.TestCase):
                     narration_provider="kokoro_local",
                 )
 
+    def test_phase8_model_cache_checksum_and_corrupt_recovery(self) -> None:
+        import hashlib
+        from worker.runtime.models import _download_file
+
+        payload = b"verified-onnx-model-bytes"
+        expected_sha = hashlib.sha256(payload).hexdigest()
+        downloads = []
+
+        class _StreamResp:
+            def __init__(self, data: bytes):
+                self._data = data
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+            def raise_for_status(self):
+                return None
+            def iter_content(self, chunk_size=1024):
+                yield self._data
+
+        def fake_get(url, stream=True, timeout=180):
+            downloads.append(url)
+            return _StreamResp(payload)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "kokoro.onnx"
+            dest.write_bytes(b"corrupted-cache-bytes")
+            _download_file("https://example.test/kokoro.onnx", dest, expected_sha256=expected_sha, http_get=fake_get)
+            self.assertEqual(dest.read_bytes(), payload)
+            self.assertEqual(len(downloads), 1)
+            # Second call with valid cache must not re-download
+            _download_file("https://example.test/kokoro.onnx", dest, expected_sha256=expected_sha, http_get=fake_get)
+            self.assertEqual(len(downloads), 1)
+
+    def test_phase8_piper_metadata_language_guard_and_no_fallback(self) -> None:
+        from worker.runtime.models import inspect_piper_model_metadata
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = root / "en_GB.onnx.json"
+            cfg.write_text(json.dumps({"language": {"code": "en_GB", "family": "en"}, "audio": {"sample_rate": 22050}}), encoding="utf-8")
+            meta = inspect_piper_model_metadata(cfg)
+            self.assertEqual(meta["languageCode"], "en_GB")
+            self.assertEqual(meta["languageFamily"], "en")
+
+            fake_bundle = {"model": root / "en_GB.onnx", "config": cfg, "metadata": meta}
+            with patch("worker.pipeline.narration.ensure_piper_models", return_value=fake_bundle):
+                with self.assertRaises(NarrationPausedError):
+                    synthesize_narration(
+                        scenes=[{"narrationText": "नमस्ते दुनिया"}],
+                        client=MagicMock(),
+                        job_id="job-piper-hi",
+                        work_dir=root,
+                        narration_provider="piper_cloud",
+                        language="hindi",
+                    )
+
+    def test_phase8_kokoro_cloud_synthesis_and_benchmark(self) -> None:
+        import sys
+        import types
+        import wave
+        import numpy as np
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            models_dir = root / "models"
+            (models_dir / "kokoro").mkdir(parents=True, exist_ok=True)
+            fake_model = models_dir / "kokoro" / "kokoro-v1.0.int8.onnx"
+            fake_voices = models_dir / "kokoro" / "voices-v1.0.bin"
+            fake_model.write_bytes(b"m")
+            fake_voices.write_bytes(b"v")
+
+            class _FakeKokoro:
+                def __init__(self, m, v):
+                    self.m = m
+                def create(self, text, voice="hm_omega", speed=0.88, lang="hi"):
+                    t = np.linspace(0.0, 0.5, 12000, endpoint=False, dtype=np.float32)
+                    return (0.2 * np.sin(2.0 * np.pi * 220.0 * t)).astype(np.float32), 24000
+
+            fake_mod = types.SimpleNamespace(Kokoro=_FakeKokoro)
+            with (
+                patch.dict(sys.modules, {"kokoro_onnx": fake_mod}),
+                patch("worker.pipeline.narration.ensure_kokoro_models", return_value={"model": fake_model, "voices": fake_voices}),
+            ):
+                res = synthesize_narration(
+                    scenes=[{"narrationText": "रात के तीन बजे सिस्टम जागा।"}],
+                    client=MagicMock(),
+                    job_id="job-kokoro-hi",
+                    work_dir=root / "work",
+                    narration_provider="kokoro_cloud",
+                    narration_voice_id="hm_omega",
+                    models_dir=models_dir,
+                    language="hindi",
+                )
+            self.assertEqual(res["providerUsed"], "kokoro_cloud")
+            self.assertEqual(res["sampleRate"], 24000)
+            self.assertTrue(res["wavPath"].is_file())
+            self.assertIn("rtf", res["benchmark"])
+            with wave.open(str(res["wavPath"]), "rb") as wf:
+                self.assertEqual(wf.getframerate(), 24000)
+                self.assertEqual(wf.getnchannels(), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

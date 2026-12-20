@@ -68,6 +68,8 @@ def run_job(
         progress_pct=35,
         current_stage_label="Synthesizing ElevenLabs Hindi/multilingual narration",
     )
+    lang_cfg = job.get("languageStrategy") or {}
+    narration_lang = str(lang_cfg.get("narrationLanguage") or "hindi")
     narration_provider = str(job.get("narrationProvider") or "elevenlabs")
     narration_voice_id = job.get("narrationVoiceId")
     narration_res = synthesize_narration(
@@ -77,6 +79,8 @@ def run_job(
         work_dir=job_work_dir,
         narration_provider=narration_provider,
         narration_voice_id=narration_voice_id,
+        models_dir=models_dir,
+        language=narration_lang,
     )
     provider_used = str(narration_res["providerUsed"])
 

@@ -25,6 +25,9 @@ jobs:
       ULTRON_WORKER_OIDC_AUDIENCE: ${{ vars.ULTRON_WORKER_OIDC_AUDIENCE || 'ultron-cloud-worker' }}
       ULTRON_JOB_ID: ${{ inputs.job_id }}
       ULTRON_WORK_DIR: ${{ github.workspace }}/work
+      ULTRON_MODELS_DIR: ${{ github.workspace }}/models
+      OMP_NUM_THREADS: "2"
+      ORT_NUM_THREADS: "2"
 
     steps:
       - name: Checkout worker
@@ -36,10 +39,18 @@ jobs:
           python-version: "3.11"
           cache: "pip"
 
-      - name: Install system FFmpeg and Unicode fonts
+      - name: Cache verified TTS models
+        uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}/models
+          key: ultron-tts-models-v1-${{ hashFiles('worker/runtime/models.py') }}
+          restore-keys: |
+            ultron-tts-models-v1-
+
+      - name: Install system FFmpeg, espeak-ng, and Unicode fonts
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends ffmpeg libsndfile1 fonts-noto-core
+          sudo apt-get install -y --no-install-recommends ffmpeg libsndfile1 espeak-ng fonts-noto-core
 
       - name: Install Python dependencies
         run: |

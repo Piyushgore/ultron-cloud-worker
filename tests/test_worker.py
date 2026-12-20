@@ -12,9 +12,18 @@ from unittest.mock import MagicMock, patch
 from worker.auth.oidc import GitHubOidcTokenProvider, OidcTokenError
 from worker.client.ultron_api import UltronApiError, UltronWorkerClient
 from worker.main import JobCancelledError, run_job
+from worker.pipeline.character import (
+    ACTION_KEYFRAMES,
+    AnimationAssetError,
+    CHARACTER_PRESETS,
+    interpolate_pose,
+    resolve_character_profile,
+)
 from worker.pipeline.narration import NarrationPausedError, synthesize_narration
-from worker.pipeline.qc import validate_srt_file
-from worker.pipeline.scenes import generate_scene_clips, generate_thumbnail
+from worker.pipeline.qc import run_quality_check, validate_srt_file, validate_story_continuity
+from worker.pipeline.render import render_final_video
+from worker.pipeline.scenes import generate_scene_clips, generate_thumbnail, render_scene_frame
+from worker.pipeline.sound_design import apply_sound_design_mix
 from worker.pipeline.subtitles import generate_srt_subtitles
 from worker.storage.drive_uploader import DriveUploadError, GoogleDriveUploader
 
@@ -270,6 +279,204 @@ class WorkerTests(unittest.TestCase):
             self.assertEqual(call_kwargs["video_ref"], "job-ok.mp4")
             self.assertEqual(call_kwargs["subtitle_ref"], "job-ok.srt")
             self.assertEqual(call_kwargs["narration_provider_used"], "elevenlabs")
+
+    def test_character_keyframe_interpolation_and_presets(self) -> None:
+        self.assertIn("arav_investigator", CHARACTER_PRESETS)
+        self.assertIn("mira_analyst", CHARACTER_PRESETS)
+        self.assertIn("kabir_architect", CHARACTER_PRESETS)
+        p0 = interpolate_pose(ACTION_KEYFRAMES["walking"], 0.0)
+        p_mid = interpolate_pose(ACTION_KEYFRAMES["walking"], 0.5)
+        self.assertNotEqual(p0.hip_dx, p_mid.hip_dx)
+        self.assertNotEqual(p0.l_hip, p_mid.l_hip)
+        with self.assertRaises(AnimationAssetError):
+            resolve_character_profile("nonexistent_rig")
+
+    def test_phase7_motion_and_continuity_rendering(self) -> None:
+        import numpy as np
+
+        f1 = render_scene_frame(
+            width=540,
+            height=960,
+            scene_index=0,
+            total_scenes=2,
+            title="Hook",
+            visual_cue="Walk",
+            progress_t=0.1,
+            character_id="arav_investigator",
+            character_action="walking",
+            character_expression="curious",
+            environment_setting="stormy_street",
+            environment_props=["streetlamp", "rain_streaks"],
+            camera_movement="tracking_shot",
+            transition_type="iris_reveal",
+        )
+        f2 = render_scene_frame(
+            width=540,
+            height=960,
+            scene_index=0,
+            total_scenes=2,
+            title="Hook",
+            visual_cue="Walk",
+            progress_t=0.6,
+            character_id="arav_investigator",
+            character_action="walking",
+            character_expression="curious",
+            environment_setting="stormy_street",
+            environment_props=["streetlamp", "rain_streaks"],
+            camera_movement="tracking_shot",
+            transition_type="iris_reveal",
+        )
+        diff = float(np.mean(np.abs(np.asarray(f2, dtype=np.float32) - np.asarray(f1, dtype=np.float32))))
+        self.assertGreater(diff, 1.5)
+
+        ok_cont = validate_story_continuity(
+            scenes=[
+                {"characterId": "arav_investigator", "continuityTag": "arc-1"},
+                {"characterId": "arav_investigator", "continuityTag": "arc-1"},
+            ],
+            expected_scenes=2,
+        )
+        self.assertTrue(ok_cont["characterConsistencyValid"])
+        self.assertTrue(ok_cont["sceneContinuityValid"])
+
+        bad_cont = validate_story_continuity(
+            scenes=[{"characterId": "invalid_rig"}],
+            expected_scenes=1,
+        )
+        self.assertFalse(bad_cont["characterConsistencyValid"])
+
+    def test_phase7_sfx_timing_and_qc_end_to_end(self) -> None:
+        import shutil
+        import wave
+        import numpy as np
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sr = 24000
+            t = np.linspace(0.0, 2.0, sr * 2, endpoint=False, dtype=np.float32)
+            voice = (0.25 * np.sin(2.0 * np.pi * 220.0 * t)).astype(np.float32)
+            raw_wav = root / "raw.wav"
+            mixed_wav = root / "mixed.wav"
+            with wave.open(str(raw_wav), "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(sr)
+                wf.writeframes((voice * 32767.0).astype(np.int16).tobytes())
+
+            mix_res = apply_sound_design_mix(
+                narration_wav=raw_wav,
+                scene_durations=[2.0],
+                sound_plan={
+                    "enabled": True,
+                    "ambientBed": "dark_cyber_pad",
+                    "duckingDb": -12,
+                    "sceneCues": [
+                        {"sceneIndex": 1, "effectType": "footstep", "timing": "start"},
+                        {"sceneIndex": 1, "effectType": "heartbeat", "offsetRatio": 0.5},
+                    ],
+                },
+                output_wav=mixed_wav,
+            )
+            self.assertTrue(mix_res["mixed"])
+            self.assertFalse(mix_res["clipped"])
+
+            scenes = [
+                {
+                    "title": "Scene 1",
+                    "narrationText": "रात के तीन बजे सिस्टम जागा।",
+                    "characterId": "mira_analyst",
+                    "characterAction": "running",
+                    "characterExpression": "determined",
+                    "environmentSetting": "dark_server_corridor",
+                    "environmentProps": ["warning_beacon", "floating_data_nodes"],
+                    "cameraMovement": "dolly_push_in",
+                    "transitionType": "iris_reveal",
+                    "continuityTag": "mira-01",
+                }
+            ]
+            scene_dirs = generate_scene_clips(scenes, [2.0], 540, 960, 30, root)
+            srt_path = root / "sub.srt"
+            generate_srt_subtitles(scenes, [2.0], srt_path)
+            self.assertTrue(validate_srt_file(srt_path)["valid"])
+
+            mp4_path = root / "out.mp4"
+            if shutil.which("ffmpeg") and shutil.which("ffprobe"):
+                scene_dirs_hd = generate_scene_clips(scenes, [2.0], 1080, 1920, 30, root / "hd")
+                render_final_video(
+                    scene_dirs=scene_dirs_hd,
+                    scene_durations=[2.0],
+                    narration_wav=mixed_wav,
+                    subtitle_srt=srt_path,
+                    output_mp4=mp4_path,
+                    width=1080,
+                    height=1920,
+                    fps=30,
+                    crf=26,
+                    max_threads=2,
+                )
+                qc = run_quality_check(
+                    mp4_path,
+                    srt_path,
+                    expected_scenes=1,
+                    expected_language="hindi",
+                    expected_aspect_ratio="9:16",
+                    expected_width=1080,
+                    expected_height=1920,
+                    expected_fps=30,
+                    scenes=scenes,
+                    scene_dirs=scene_dirs_hd,
+                )
+            else:
+                mp4_path.write_bytes(b"\x00" * 4096)
+                probe_json = json.dumps({
+                    "format": {"duration": "2.0"},
+                    "streams": [
+                        {"codec_type": "video", "width": 1080, "height": 1920, "r_frame_rate": "30/1", "duration": "2.0"},
+                        {"codec_type": "audio", "duration": "2.0"},
+                    ],
+                })
+                motion_frame_a = np.zeros((160, 90, 3), dtype=np.uint8)
+                motion_frame_b = np.full((160, 90, 3), 24, dtype=np.uint8)
+                raw_motion = motion_frame_a.tobytes() + motion_frame_b.tobytes()
+
+                def fake_subprocess(cmd, **kwargs):
+                    res = MagicMock()
+                    res.returncode = 0
+                    if cmd[0] == "ffprobe":
+                        res.stdout = probe_json
+                        res.stderr = ""
+                    elif "rgb24" in cmd:
+                        res.stdout = raw_motion
+                        res.stderr = b""
+                    elif "volumedetect" in cmd:
+                        res.stdout = ""
+                        res.stderr = "max_volume: -4.2 dB"
+                    else:
+                        res.stdout = ""
+                        res.stderr = ""
+                    return res
+
+                with patch("worker.pipeline.qc.subprocess.run", side_effect=fake_subprocess):
+                    qc = run_quality_check(
+                        mp4_path,
+                        srt_path,
+                        expected_scenes=1,
+                        expected_language="hindi",
+                        expected_aspect_ratio="9:16",
+                        expected_width=1080,
+                        expected_height=1920,
+                        expected_fps=30,
+                        scenes=scenes,
+                        scene_dirs=scene_dirs,
+                    )
+
+            self.assertTrue(qc["overallPassed"], msg=str(qc))
+            self.assertEqual(qc["width"], 1080)
+            self.assertEqual(qc["height"], 1920)
+            self.assertGreaterEqual(qc["fps"], 29.0)
+            self.assertTrue(qc["motionDetected"])
+            self.assertTrue(qc["characterConsistencyValid"])
+            self.assertTrue(qc["sceneContinuityValid"])
 
 
 if __name__ == "__main__":

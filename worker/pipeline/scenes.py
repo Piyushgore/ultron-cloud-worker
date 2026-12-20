@@ -2,53 +2,25 @@
 
 from __future__ import annotations
 
-import math
 from pathlib import Path
 import re
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 from PIL import Image, ImageDraw, ImageFont
+
+from worker.pipeline.character import (
+    AnimationAssetError,
+    draw_character_rig,
+    resolve_character_profile,
+)
+from worker.pipeline.environment import (
+    compute_camera_state,
+    draw_environment_layers,
+    draw_foreground_layer,
+)
 
 
 DEVANAGARI_RE = re.compile(r"[\u0900-\u097F]")
 FRAMES_PER_SCENE = 24
-
-ENVIRONMENTS: Dict[str, Dict[str, Tuple[int, int, int]]] = {
-    "midnight_city_rooftop": {
-        "sky_top": (8, 12, 28),
-        "sky_bottom": (22, 32, 62),
-        "ground": (14, 18, 30),
-        "rim": (56, 189, 248),
-        "accent": (251, 191, 36),
-    },
-    "dark_server_corridor": {
-        "sky_top": (6, 10, 20),
-        "sky_bottom": (14, 24, 42),
-        "ground": (10, 14, 24),
-        "rim": (34, 211, 238),
-        "accent": (244, 63, 94),
-    },
-    "glowing_lab": {
-        "sky_top": (10, 14, 28),
-        "sky_bottom": (26, 22, 54),
-        "ground": (16, 16, 32),
-        "rim": (167, 139, 250),
-        "accent": (52, 211, 153),
-    },
-    "stormy_street": {
-        "sky_top": (10, 14, 22),
-        "sky_bottom": (28, 36, 52),
-        "ground": (16, 20, 28),
-        "rim": (148, 163, 184),
-        "accent": (250, 204, 21),
-    },
-    "ancient_library": {
-        "sky_top": (18, 12, 16),
-        "sky_bottom": (38, 24, 24),
-        "ground": (24, 16, 16),
-        "rim": (251, 191, 36),
-        "accent": (248, 113, 113),
-    },
-}
 
 
 def _has_devanagari(text: str) -> bool:
@@ -99,126 +71,36 @@ def _wrap_text(text: str, max_chars: int = 24) -> List[str]:
     return lines[:3]
 
 
-def _draw_environment(
-    draw: ImageDraw.ImageDraw,
+def _clamp_safe_character_pos(pos: Optional[Dict[str, Any]]) -> Tuple[float, float, float, str]:
+    raw = pos or {}
+    x_norm = max(0.24, min(0.76, float(raw.get("x", 0.50))))
+    y_norm = max(0.50, min(0.80, float(raw.get("y", 0.74))))
+    scale_mul = max(0.75, min(1.35, float(raw.get("scale", 1.0))))
+    facing = "left" if str(raw.get("facing", "right")).lower() == "left" else "right"
+    return x_norm, y_norm, scale_mul, facing
+
+
+def _apply_transition_overlay(
+    img: Image.Image,
+    transition_type: str,
+    progress_t: float,
     w: int,
     h: int,
-    env_name: str,
-    cam_pan_x: float,
-    progress_t: float,
-    scene_index: int,
-) -> Dict[str, Tuple[int, int, int]]:
-    palette = ENVIRONMENTS.get(env_name, ENVIRONMENTS["midnight_city_rooftop"])
-    top = palette["sky_top"]
-    bot = palette["sky_bottom"]
-    # Vertical atmospheric gradient
-    bands = 24
-    band_h = max(1, h // bands + 1)
-    for b in range(bands):
-        ratio = b / float(bands - 1)
-        r = int(top[0] + (bot[0] - top[0]) * ratio)
-        g = int(top[1] + (bot[1] - top[1]) * ratio)
-        bl = int(top[2] + (bot[2] - top[2]) * ratio)
-        draw.rectangle([0, b * band_h, w, (b + 1) * band_h], fill=(r, g, bl))
-
-    # Parallax background skyline / corridor pillars
-    horizon_y = int(h * 0.70)
-    parallax = int(cam_pan_x * 60)
-    for i in range(-1, 9):
-        bx = int(i * (w * 0.16) - parallax)
-        bh = int(h * (0.18 + ((i * 37 + scene_index * 13) % 5) * 0.05))
-        bw = int(w * 0.13)
-        draw.rectangle([bx, horizon_y - bh, bx + bw, horizon_y], fill=(12, 16, 32))
-        # Subtle lit windows / rack LEDs
-        for wy in range(horizon_y - bh + 18, horizon_y - 16, 26):
-            if (wy + i) % 3 == 0:
-                draw.rectangle([bx + 14, wy, bx + bw - 14, wy + 6], fill=palette["rim"])
-
-    # Atmospheric particles / embers / rain streaks
-    for p in range(16):
-        px = int(((p * 97 + progress_t * 140 + scene_index * 41) % w))
-        py = int(((p * 173 + progress_t * 220) % horizon_y))
-        draw.ellipse([px - 3, py - 3, px + 3, py + 3], fill=palette["accent"])
-
-    # Ground plane
-    draw.rectangle([0, horizon_y, w, h], fill=palette["ground"])
-    draw.line([(0, horizon_y), (w, horizon_y)], fill=palette["rim"], width=3)
-    return palette
-
-
-def _draw_animated_character(
-    draw: ImageDraw.ImageDraw,
-    w: int,
-    h: int,
-    palette: Dict[str, Tuple[int, int, int]],
-    action: str,
-    expression: str,
-    progress_t: float,
-    zoom: float,
-) -> None:
-    """Draw an articulated animated storyteller character with continuous coat/silhouette."""
-    cx = int(w * 0.5 + math.sin(progress_t * math.pi * 2.0) * 14 * zoom)
-    breathe = int(math.sin(progress_t * math.pi * 4.0) * 6)
-    base_y = int(h * 0.72) + breathe
-
-    scale = (min(w, h) / 1080.0) * zoom
-    torso_w = int(170 * scale)
-    torso_h = int(250 * scale)
-    head_r = int(68 * scale)
-
-    # Coat / torso silhouette with rim lighting
-    coat_top_y = base_y - torso_h
-    coat_pts = [
-        (cx - torso_w // 2, coat_top_y),
-        (cx + torso_w // 2, coat_top_y),
-        (cx + int(torso_w * 0.68), base_y + int(120 * scale)),
-        (cx - int(torso_w * 0.68), base_y + int(120 * scale)),
-    ]
-    draw.polygon(coat_pts, fill=(24, 30, 52), outline=palette["rim"], width=4)
-
-    # Animated gesturing arm
-    arm_angle = math.sin(progress_t * math.pi * 3.0) * 0.45
-    if action == "protagonist_investigates":
-        arm_angle = -0.6 + math.sin(progress_t * math.pi * 2.0) * 0.25
-    elif action == "reveal_discovery":
-        arm_angle = -0.9 + progress_t * 0.4
-    shoulder = (cx + torso_w // 2 - 10, coat_top_y + int(30 * scale))
-    hand = (
-        shoulder[0] + int(math.cos(arm_angle) * 115 * scale),
-        shoulder[1] + int(math.sin(arm_angle) * 115 * scale),
-    )
-    draw.line([shoulder, hand], fill=(36, 46, 78), width=max(10, int(24 * scale)))
-    draw.ellipse(
-        [hand[0] - int(16 * scale), hand[1] - int(16 * scale), hand[0] + int(16 * scale), hand[1] + int(16 * scale)],
-        fill=palette["accent"],
-    )
-
-    # Head with subtle expressive tilt
-    head_tilt = int(math.sin(progress_t * math.pi * 2.0) * 6 * scale)
-    hx = cx + head_tilt
-    hy = coat_top_y - head_r - int(12 * scale)
-    draw.ellipse(
-        [hx - head_r, hy - head_r, hx + head_r, hy + head_r],
-        fill=(30, 38, 64),
-        outline=palette["rim"],
-        width=4,
-    )
-
-    # Expressive eyes (periodic blink)
-    is_blinking = 0.45 < (progress_t % 0.5) < 0.49
-    eye_h = max(2, int((4 if is_blinking else 14) * scale))
-    eye_w = int(16 * scale)
-    eye_y = hy - int(8 * scale)
-    eye_color = palette["accent"] if expression in ("curious", "surprised") else (226, 232, 240)
-    draw.ellipse([hx - int(28 * scale) - eye_w // 2, eye_y - eye_h // 2, hx - int(28 * scale) + eye_w // 2, eye_y + eye_h // 2], fill=eye_color)
-    draw.ellipse([hx + int(28 * scale) - eye_w // 2, eye_y - eye_h // 2, hx + int(28 * scale) + eye_w // 2, eye_y + eye_h // 2], fill=eye_color)
-
-    # Lip-sync speaking mouth motion
-    mouth_open = int((4 + 10 * abs(math.sin(progress_t * math.pi * 8.0))) * scale)
-    draw.ellipse(
-        [hx - int(14 * scale), hy + int(22 * scale) - mouth_open // 2, hx + int(14 * scale), hy + int(22 * scale) + mouth_open // 2],
-        fill=palette["rim"],
-    )
+) -> Image.Image:
+    tt = (transition_type or "cut").lower()
+    if tt == "dip_to_black" and progress_t < 0.16:
+        alpha = int(220 * (1.0 - progress_t / 0.16))
+        overlay = Image.new("RGBA", (w, h), (4, 6, 12, alpha))
+        return Image.alpha_composite(img.convert("RGBA"), overlay).convert("RGB")
+    if tt == "iris_reveal" and progress_t < 0.22:
+        u = progress_t / 0.22
+        mask = Image.new("RGBA", (w, h), (4, 6, 12, 235))
+        mdraw = ImageDraw.Draw(mask)
+        rad = int((max(w, h) * 0.75) * max(0.08, u))
+        cx, cy = w // 2, int(h * 0.56)
+        mdraw.ellipse([cx - rad, cy - rad, cx + rad, cy + rad], fill=(0, 0, 0, 0))
+        return Image.alpha_composite(img.convert("RGBA"), mask).convert("RGB")
+    return img
 
 
 def render_scene_frame(
@@ -235,49 +117,69 @@ def render_scene_frame(
     character_action: str = "character_explains",
     character_expression: str = "focused",
     camera_movement: str = "dolly_push_in",
+    character_id: str = "arav_investigator",
+    character_position: Optional[Dict[str, Any]] = None,
+    environment_props: Optional[List[str]] = None,
+    transition_type: str = "cut",
 ) -> Image.Image:
-    """Render an unbranded animated storytelling frame (zero HUD/ULTRON branding)."""
+    """Render an unbranded articulated character & layered environment frame (zero ULTRON branding)."""
+    if width <= 0 or height <= 0:
+        raise AnimationAssetError(f"Invalid render dimensions: {width}x{height}")
+
+    profile = resolve_character_profile(character_id)
     img = Image.new("RGB", (width, height), (8, 12, 24))
     draw = ImageDraw.Draw(img)
 
-    cam_pan_x = (progress_t - 0.5) if "pan" in camera_movement else 0.0
-    zoom = 1.0 + (0.12 * progress_t if "push_in" in camera_movement else -0.08 * progress_t if "zoom_out" in camera_movement else 0.04 * math.sin(progress_t * math.pi))
+    pan_x, zoom, _reveal = compute_camera_state(camera_movement, progress_t)
+    if transition_type == "whip_pan" and progress_t < 0.18:
+        pan_x += (1.0 - progress_t / 0.18) * 0.9
 
-    palette = _draw_environment(
+    palette, horizon_y = draw_environment_layers(
         draw=draw,
         w=width,
         h=height,
         env_name=environment_setting,
-        cam_pan_x=cam_pan_x,
+        pan_x=pan_x,
+        zoom=zoom,
         progress_t=progress_t,
         scene_index=scene_index,
+        props=environment_props,
     )
 
-    _draw_animated_character(
+    x_norm, y_norm, scale_mul, facing = _clamp_safe_character_pos(character_position)
+    char_cx = width * x_norm - pan_x * 45.0
+    char_ground_y = max(float(horizon_y) + 28.0, height * y_norm)
+    base_scale = (min(width, height) / 1080.0) * 1.18 * zoom * scale_mul
+
+    draw_character_rig(
         draw=draw,
-        w=width,
-        h=height,
-        palette=palette,
+        center_x=char_cx,
+        ground_y=char_ground_y,
+        scale=base_scale,
+        profile=profile,
         action=character_action,
         expression=character_expression,
         progress_t=progress_t,
-        zoom=zoom,
+        rim_color=palette["rim"],
+        facing=facing,
     )
 
-    # Story-only kinetic emphasis text in upper safe zone (no ULTRON branding)
+    draw_foreground_layer(draw=draw, w=width, h=height, palette=palette, pan_x=pan_x)
+
+    # Story-only kinetic emphasis text in upper portrait safe zone (no ULTRON branding)
     emphasis = (on_screen_text or "").strip()
     if emphasis:
         font = _load_font(max(36, width // 18), emphasis)
-        y_pos = int(height * 0.14)
+        y_pos = int(height * 0.12)
         for line in _wrap_text(emphasis, max_chars=22):
             bbox = draw.textbbox((0, 0), line, font=font)
             tw = bbox[2] - bbox[0]
-            tx = max(40, (width - tw) // 2)
+            tx = max(48, min(width - tw - 48, (width - tw) // 2))
             draw.text((tx + 3, y_pos + 3), line, fill=(0, 0, 0), font=font)
             draw.text((tx, y_pos), line, fill=(248, 250, 252), font=font)
             y_pos += int(max(44, width // 15))
 
-    return img
+    return _apply_transition_overlay(img, transition_type, progress_t, width, height)
 
 
 def generate_scene_clips(
@@ -288,7 +190,10 @@ def generate_scene_clips(
     fps: int,
     work_dir: Path,
 ) -> List[Path]:
-    """Generate 24-frame smooth animated storytelling sequences per scene."""
+    """Generate 24-frame articulated character & environment sequences per scene (fail-closed)."""
+    if not scenes:
+        raise AnimationAssetError("Cannot generate scene clips: scenes list is empty.")
+
     scenes_dir = work_dir / "scenes"
     scenes_dir.mkdir(parents=True, exist_ok=True)
     generated: List[Path] = []
@@ -303,6 +208,10 @@ def generate_scene_clips(
         action = str(scene.get("characterAction") or "character_explains")
         expression = str(scene.get("characterExpression") or "focused")
         cam_move = str(scene.get("cameraMovement") or "dolly_push_in")
+        char_id = str(scene.get("characterId") or "arav_investigator")
+        char_pos = scene.get("characterPosition") if isinstance(scene.get("characterPosition"), dict) else None
+        env_props = scene.get("environmentProps") if isinstance(scene.get("environmentProps"), list) else None
+        transition_type = str(scene.get("transitionType") or ("iris_reveal" if idx == 0 else "cut"))
 
         scene_sub = scenes_dir / f"scene_{idx:03d}"
         scene_sub.mkdir(parents=True, exist_ok=True)
@@ -321,6 +230,10 @@ def generate_scene_clips(
                 character_action=action,
                 character_expression=expression,
                 camera_movement=cam_move,
+                character_id=char_id,
+                character_position=char_pos,
+                environment_props=env_props,
+                transition_type=transition_type,
             )
             img.save(scene_sub / f"frame_{k:02d}.png", format="PNG")
         generated.append(scene_sub)
@@ -334,6 +247,7 @@ def generate_thumbnail(
     width: int = 1080,
     height: int = 1920,
     aspect_ratio: str = "9:16",
+    character_id: str = "arav_investigator",
 ) -> Path:
     """Render an unbranded portrait (1080x1920) or landscape (1280x720) story thumbnail."""
     if aspect_ratio == "16:9" and height > width:
@@ -348,13 +262,15 @@ def generate_thumbnail(
         total_scenes=1,
         title=title,
         visual_cue=subtitle,
-        progress_t=0.35,
+        progress_t=0.45,
         template="story_sequence",
         on_screen_text=title,
         environment_setting="midnight_city_rooftop",
         character_action="protagonist_investigates",
         character_expression="curious",
         camera_movement="dolly_push_in",
+        character_id=character_id,
+        transition_type="cut",
     )
     img.save(output_path, format="PNG")
     return output_path

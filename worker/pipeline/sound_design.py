@@ -29,6 +29,33 @@ def _generate_sfx(effect_type: str, sample_rate: int, duration_sec: float = 0.65
     if effect_type == "reveal":
         tone = 0.11 * np.sin(2.0 * np.pi * 440.0 * t) + 0.07 * np.sin(2.0 * np.pi * 660.0 * t)
         return (tone * env).astype(np.float32)
+    if effect_type == "footstep":
+        step_dur = int(min(n, sample_rate * 0.14))
+        out = np.zeros(n, dtype=np.float32)
+        for idx, offset in enumerate((0, int(sample_rate * 0.28))):
+            if offset + step_dur <= n:
+                st = np.linspace(0.0, 0.14, step_dur, endpoint=False, dtype=np.float32)
+                freq = np.linspace(115.0 - idx * 8.0, 48.0, step_dur, dtype=np.float32)
+                phase = 2.0 * np.pi * np.cumsum(freq) / sample_rate
+                out[offset : offset + step_dur] += (0.18 * np.sin(phase) * np.exp(-st * 18.0)).astype(np.float32)
+        return out
+    if effect_type == "heartbeat":
+        out = np.zeros(n, dtype=np.float32)
+        pulse_len = int(min(n, sample_rate * 0.18))
+        for offset in (0, int(sample_rate * 0.22)):
+            if offset + pulse_len <= n:
+                pt = np.linspace(0.0, 0.18, pulse_len, endpoint=False, dtype=np.float32)
+                out[offset : offset + pulse_len] += (0.20 * np.sin(2.0 * np.pi * 58.0 * pt) * np.exp(-pt * 14.0)).astype(np.float32)
+        return out
+    if effect_type == "data_blip":
+        tone = 0.09 * np.sin(2.0 * np.pi * 980.0 * t) + 0.05 * np.sin(2.0 * np.pi * 1470.0 * t)
+        return (tone * np.exp(-t * 11.0)).astype(np.float32)
+    if effect_type == "thunder":
+        rng = np.random.default_rng(99)
+        noise = rng.normal(0.0, 0.14, n).astype(np.float32)
+        kernel = np.ones(48, dtype=np.float32) / 48.0
+        rumble = np.convolve(noise, kernel, mode="same")
+        return (rumble * np.exp(-t * 2.4)).astype(np.float32)
     if effect_type in ("whoosh", "transition"):
         rng = np.random.default_rng(42)
         noise = rng.normal(0.0, 0.08, n).astype(np.float32)
@@ -56,6 +83,49 @@ def _generate_ambient_pad(bed_style: str, total_samples: int, sample_rate: int):
     return (pad * lfo).astype(np.float32)
 
 
+def _read_wav_mono(path: Path):
+    import numpy as np
+
+    try:
+        import soundfile as sf
+
+        voice, sr = sf.read(str(path), dtype="float32")
+        if voice.ndim > 1:
+            voice = voice.mean(axis=1)
+        return voice, int(sr)
+    except ImportError:
+        import wave
+
+        with wave.open(str(path), "rb") as wf:
+            sr = wf.getframerate()
+            channels = wf.getnchannels()
+            raw = wf.readframes(wf.getnframes())
+        arr = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+        if channels > 1:
+            arr = arr.reshape(-1, channels).mean(axis=1)
+        return arr, int(sr)
+
+
+def _write_wav_pcm16(path: Path, samples, sr: int) -> None:
+    import numpy as np
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        import soundfile as sf
+
+        sf.write(str(path), samples, int(sr), subtype="PCM_16")
+    except ImportError:
+        import wave
+
+        clipped = np.clip(samples, -1.0, 1.0)
+        pcm = (clipped * 32767.0).astype(np.int16)
+        with wave.open(str(path), "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(int(sr))
+            wf.writeframes(pcm.tobytes())
+
+
 def apply_sound_design_mix(
     narration_wav: Path,
     scene_durations: List[float],
@@ -64,15 +134,12 @@ def apply_sound_design_mix(
 ) -> Dict[str, Any]:
     """Mix procedural ambient bed and SFX under narration with ducking and clipping prevention."""
     import numpy as np
-    import soundfile as sf
 
-    voice, sr = sf.read(str(narration_wav), dtype="float32")
-    if voice.ndim > 1:
-        voice = voice.mean(axis=1)
+    voice, sr = _read_wav_mono(narration_wav)
 
     if not sound_plan or not sound_plan.get("enabled", True):
         peak = float(np.max(np.abs(voice))) if len(voice) else 0.0
-        sf.write(str(output_wav), voice, int(sr), subtype="PCM_16")
+        _write_wav_pcm16(output_wav, voice, int(sr))
         return {"mixed": False, "peakAmplitude": round(peak, 4), "clipped": peak >= 0.99}
 
     total_samples = len(voice)
@@ -96,7 +163,11 @@ def apply_sound_design_mix(
             continue
         timing = str(cue.get("timing") or "start")
         dur = scene_durations[s_idx] if s_idx < len(scene_durations) else 3.0
-        offset_sec = scene_offsets[s_idx] + (dur * 0.45 if timing == "mid" else max(0.0, dur - 0.65) if timing == "end" else 0.0)
+        if isinstance(cue.get("offsetRatio"), (int, float)):
+            ratio = max(0.0, min(0.95, float(cue["offsetRatio"])))
+            offset_sec = scene_offsets[s_idx] + dur * ratio
+        else:
+            offset_sec = scene_offsets[s_idx] + (dur * 0.45 if timing == "mid" else max(0.0, dur - 0.65) if timing == "end" else 0.0)
         start_sample = int(offset_sec * sr)
         sfx = _generate_sfx(effect, int(sr))
         end_sample = min(total_samples, start_sample + len(sfx))
@@ -120,8 +191,7 @@ def apply_sound_design_mix(
         mixed = (mixed * (0.891 / peak)).astype(np.float32)
         peak = float(np.max(np.abs(mixed)))
 
-    output_wav.parent.mkdir(parents=True, exist_ok=True)
-    sf.write(str(output_wav), mixed, int(sr), subtype="PCM_16")
+    _write_wav_pcm16(output_wav, mixed, int(sr))
     return {
         "mixed": True,
         "ambientBed": bed_style,

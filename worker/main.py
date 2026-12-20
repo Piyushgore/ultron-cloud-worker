@@ -91,7 +91,7 @@ def run_job(
         job_id,
         status="ASSET_GENERATION",
         progress_pct=55,
-        current_stage_label="Generating procedural animated scene frames",
+        current_stage_label="Rendering articulated 2D character & environment animation",
         last_successful_stage="NARRATION",
         narration_provider_used=provider_used,
     )
@@ -158,6 +158,8 @@ def run_job(
         expected_width=width,
         expected_height=height,
         expected_fps=fps,
+        scenes=scenes,
+        scene_dirs=scene_dirs,
     )
     if not qc_report.get("overallPassed"):
         raise RuntimeError(f"Quality control failed: {qc_report.get('suggestedCorrections')}")

@@ -68,11 +68,15 @@ def run_job(
         progress_pct=35,
         current_stage_label="Synthesizing ElevenLabs Hindi/multilingual narration",
     )
+    narration_provider = str(job.get("narrationProvider") or "elevenlabs")
+    narration_voice_id = job.get("narrationVoiceId")
     narration_res = synthesize_narration(
         scenes,
         client=client,
         job_id=job_id,
         work_dir=job_work_dir,
+        narration_provider=narration_provider,
+        narration_voice_id=narration_voice_id,
     )
     provider_used = str(narration_res["providerUsed"])
 

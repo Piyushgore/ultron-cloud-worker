@@ -20,8 +20,16 @@ def synthesize_narration(
     client: Any,
     job_id: str,
     work_dir: Path,
+    narration_provider: str = "elevenlabs",
+    narration_voice_id: str | None = None,
 ) -> Dict[str, Any]:
-    """Synthesize per-scene narration exclusively via ULTRON's ElevenLabs endpoint."""
+    """Synthesize per-scene narration using the explicitly selected provider (no silent fallback)."""
+    provider = (narration_provider or "elevenlabs").strip().lower()
+    if provider != "elevenlabs":
+        raise NarrationPausedError(
+            f"Selected narration provider '{provider}' is a local runtime and is not installed on this cloud worker. Automatic fallback is disabled; select ElevenLabs or run locally."
+        )
+
     audio_dir = work_dir / "audio"
     audio_dir.mkdir(parents=True, exist_ok=True)
     narration_wav = audio_dir / "narration.wav"

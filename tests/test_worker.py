@@ -478,6 +478,17 @@ class WorkerTests(unittest.TestCase):
             self.assertTrue(qc["characterConsistencyValid"])
             self.assertTrue(qc["sceneContinuityValid"])
 
+    def test_narration_pauses_when_local_provider_selected_on_cloud_worker(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(NarrationPausedError):
+                synthesize_narration(
+                    scenes=[{"narrationText": "Hello"}],
+                    client=MagicMock(),
+                    job_id="job-local-prov",
+                    work_dir=Path(tmp),
+                    narration_provider="kokoro_local",
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

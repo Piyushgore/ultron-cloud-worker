@@ -16,6 +16,10 @@ class UltronApiError(RuntimeError):
         self.status_code = status_code
 
 
+class JobAlreadyCancelledError(UltronApiError):
+    """Raised when the control plane rejects claiming a cancelled job."""
+
+
 class UltronWorkerClient:
     """Communicates with ULTRON's /api/youtube-studio/worker/* endpoints using OIDC."""
 
@@ -58,6 +62,20 @@ class UltronWorkerClient:
                 continue
 
             if not response.ok:
+                if path == "/api/youtube-studio/worker/claim" and response.status_code == 400:
+                    try:
+                        error_data = response.json()
+                    except ValueError:
+                        error_data = {}
+                    if (
+                        isinstance(error_data, dict)
+                        and error_data.get("error")
+                        == "Production job cannot be claimed in status CANCELLED."
+                    ):
+                        raise JobAlreadyCancelledError(
+                            f"ULTRON API {path} rejected a cancelled job.",
+                            status_code=response.status_code,
+                        )
                 detail = response.text[:400] if response.text else response.reason
                 raise UltronApiError(
                     f"ULTRON API {path} failed ({response.status_code}): {detail}",

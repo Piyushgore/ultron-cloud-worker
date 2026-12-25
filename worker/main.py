@@ -8,7 +8,7 @@ import sys
 from typing import Any, Dict, List
 
 from worker.auth.oidc import GitHubOidcTokenProvider
-from worker.client.ultron_api import UltronWorkerClient
+from worker.client.ultron_api import JobAlreadyCancelledError, UltronWorkerClient
 from worker.pipeline.narration import NarrationPausedError, synthesize_narration
 from worker.pipeline.qc import run_quality_check
 from worker.pipeline.render import render_final_video
@@ -239,6 +239,8 @@ def main() -> int:
 
     try:
         run_job(client=client, job_id=job_id, models_dir=models_dir, work_dir=work_dir)
+        return 0
+    except JobAlreadyCancelledError:
         return 0
     except JobCancelledError:
         try:

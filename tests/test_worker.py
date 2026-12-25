@@ -10,8 +10,12 @@ import unittest
 from unittest.mock import MagicMock, patch
 
 from worker.auth.oidc import GitHubOidcTokenProvider, OidcTokenError
-from worker.client.ultron_api import UltronApiError, UltronWorkerClient
-from worker.main import JobCancelledError, run_job
+from worker.client.ultron_api import (
+    JobAlreadyCancelledError,
+    UltronApiError,
+    UltronWorkerClient,
+)
+from worker.main import JobCancelledError, main, run_job
 from worker.pipeline.character import (
     ACTION_KEYFRAMES,
     AnimationAssetError,
@@ -96,6 +100,49 @@ class WorkerTests(unittest.TestCase):
         res = client.heartbeat("job-123")
         self.assertTrue(res["ok"])
         self.assertEqual(seen_auth, ["Bearer expired-jwt", "Bearer fresh-jwt"])
+
+    def test_claim_reports_already_cancelled_job_as_terminal(self) -> None:
+        mock_oidc = MagicMock()
+        mock_oidc.get_token.return_value = "jwt"
+        client = UltronWorkerClient(
+            base_url="https://ultron.example.com",
+            oidc_provider=mock_oidc,
+            http_post=lambda *args, **kwargs: _FakeResponse(
+                400,
+                {"error": "Production job cannot be claimed in status CANCELLED."},
+            ),
+        )
+
+        with self.assertRaises(JobAlreadyCancelledError):
+            client.claim_job("job-cancelled")
+
+    def test_claim_keeps_other_api_errors_failing(self) -> None:
+        mock_oidc = MagicMock()
+        mock_oidc.get_token.return_value = "jwt"
+        client = UltronWorkerClient(
+            base_url="https://ultron.example.com",
+            oidc_provider=mock_oidc,
+            http_post=lambda *args, **kwargs: _FakeResponse(
+                400, {"error": "Invalid production job."}
+            ),
+        )
+
+        with self.assertRaises(UltronApiError) as raised:
+            client.claim_job("job-invalid")
+        self.assertNotIsInstance(raised.exception, JobAlreadyCancelledError)
+
+    def test_main_succeeds_when_job_was_cancelled_before_claim(self) -> None:
+        with (
+            patch.dict(
+                "os.environ",
+                {"ULTRON_APP_URL": "https://ultron.example.com", "ULTRON_JOB_ID": "job-cancelled"},
+            ),
+            patch("worker.main.GitHubOidcTokenProvider"),
+            patch("worker.main.UltronWorkerClient") as client_class,
+            patch("worker.main.run_job", side_effect=JobAlreadyCancelledError("already cancelled")),
+        ):
+            self.assertEqual(main(), 0)
+            client_class.return_value.cancel_job.assert_not_called()
 
     def test_drive_uploader_resumable_and_sha256(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

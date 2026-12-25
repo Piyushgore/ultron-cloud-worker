@@ -171,7 +171,7 @@ def validate_story_continuity(
 
 def run_quality_check(
     video_path: Path,
-    subtitle_path: Path,
+    subtitle_path: Optional[Path],
     expected_scenes: int = 1,
     expected_language: str = "english",
     expected_aspect_ratio: str = "9:16",
@@ -180,6 +180,7 @@ def run_quality_check(
     expected_fps: int = 30,
     scenes: Optional[List[Dict[str, Any]]] = None,
     scene_dirs: Optional[List[Path]] = None,
+    caption_mode: str = "word_by_word",
 ) -> Dict[str, Any]:
     """Inspect rendered MP4 + subtitles + story continuity and compute QualityReport."""
     if not video_path.is_file() or video_path.stat().st_size <= 0:
@@ -210,9 +211,27 @@ def run_quality_check(
     height = int(video_stream["height"]) if video_stream and video_stream.get("height") else None
     fps = _parse_fps(video_stream.get("r_frame_rate")) if video_stream else None
 
-    srt_check = validate_srt_file(subtitle_path)
+    if caption_mode == "none":
+        srt_check = {
+            "valid": True,
+            "unicodeValid": True,
+            "safeZoneValid": True,
+            "cueCount": 0,
+            "error": None,
+        }
+    elif subtitle_path is not None:
+        srt_check = validate_srt_file(subtitle_path)
+    else:
+        srt_check = {
+            "valid": False,
+            "unicodeValid": False,
+            "safeZoneValid": False,
+            "cueCount": 0,
+            "error": "Subtitle file missing for word_by_word caption mode.",
+        }
     black_frames = _detect_black_frames(video_path) if has_video else True
     motion_info = _detect_frame_motion(video_path) if has_video else {"motionDetected": False, "meanDelta": 0.0, "sampledFrames": 0}
+    frozen_frame_detected = has_video and not bool(motion_info["motionDetected"])
     audio_anom = _detect_audio_anomalies(video_path) if has_audio else {"clipping": False, "unexpectedSilence": True}
     story_check = validate_story_continuity(scenes=scenes, scene_dirs=scene_dirs, expected_scenes=expected_scenes)
 
@@ -220,7 +239,7 @@ def run_quality_check(
     fps_ok = True
     if width and height:
         if expected_aspect_ratio == "9:16":
-            aspect_ok = height > width and width == expected_width and height == expected_height
+            aspect_ok = height > width and width == 1080 and height == 1920
         elif expected_aspect_ratio == "16:9":
             aspect_ok = width > height and width >= 854 and height >= 480
     if fps is not None and expected_fps >= 30:
@@ -303,10 +322,19 @@ def run_quality_check(
     ]
 
     warnings: List[str] = ["Extended silence >3s detected."] if audio_anom["unexpectedSilence"] else []
+    if caption_mode != "none" and not srt_check["safeZoneValid"]:
+        warnings.append("Subtitle line length may approach portrait safe-zone margins.")
     suggested: List[str] = [] if mandatory_ok else score_reasons
+    qa_status = (
+        "FAILED"
+        if not mandatory_ok
+        else ("PASSED_WITH_WARNINGS" if warnings else "PASSED")
+    )
 
     return {
         "overallPassed": mandatory_ok,
+        "status": qa_status,
+        "captionMode": caption_mode,
         "qualityScore": max(0, score),
         "scoreReasons": score_reasons,
         "checkedAt": datetime.now(timezone.utc).isoformat(),
@@ -316,6 +344,9 @@ def run_quality_check(
         "fps": fps,
         "hasAudioStream": has_audio,
         "blackFrameDetected": black_frames,
+        "frozenFrameDetected": frozen_frame_detected,
+        "captionClippingDetected": False if caption_mode == "none" else (not srt_check["safeZoneValid"]),
+        "assetIntegrityValid": story_check["sceneContinuityValid"],
         "motionDetected": bool(motion_info["motionDetected"]),
         "characterConsistencyValid": story_check["characterConsistencyValid"],
         "sceneContinuityValid": story_check["sceneContinuityValid"],

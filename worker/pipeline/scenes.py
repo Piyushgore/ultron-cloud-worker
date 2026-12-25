@@ -17,10 +17,14 @@ from worker.pipeline.environment import (
     draw_environment_layers,
     draw_foreground_layer,
 )
+from worker.pipeline.visual_engine import (
+    infer_visual_subject,
+    render_subject_scene,
+)
 
 
 DEVANAGARI_RE = re.compile(r"[\u0900-\u097F]")
-FRAMES_PER_SCENE = 24
+FRAMES_PER_SCENE = 30
 
 
 def _has_devanagari(text: str) -> bool:
@@ -121,12 +125,13 @@ def render_scene_frame(
     character_position: Optional[Dict[str, Any]] = None,
     environment_props: Optional[List[str]] = None,
     transition_type: str = "cut",
+    visual_subject: Optional[str] = None,
+    show_presenter: bool = False,
 ) -> Image.Image:
-    """Render an unbranded articulated character & layered environment frame (zero ULTRON branding)."""
+    """Render an unbranded subject-driven cinematic frame (presenter only when explicitly enabled)."""
     if width <= 0 or height <= 0:
         raise AnimationAssetError(f"Invalid render dimensions: {width}x{height}")
 
-    profile = resolve_character_profile(character_id)
     img = Image.new("RGB", (width, height), (8, 12, 24))
     draw = ImageDraw.Draw(img)
 
@@ -134,37 +139,49 @@ def render_scene_frame(
     if transition_type == "whip_pan" and progress_t < 0.18:
         pan_x += (1.0 - progress_t / 0.18) * 0.9
 
-    palette, horizon_y = draw_environment_layers(
-        draw=draw,
-        w=width,
-        h=height,
-        env_name=environment_setting,
-        pan_x=pan_x,
-        zoom=zoom,
-        progress_t=progress_t,
-        scene_index=scene_index,
-        props=environment_props,
-    )
+    if show_presenter:
+        profile = resolve_character_profile(character_id)
+        palette, horizon_y = draw_environment_layers(
+            draw=draw,
+            w=width,
+            h=height,
+            env_name=environment_setting,
+            pan_x=pan_x,
+            zoom=zoom,
+            progress_t=progress_t,
+            scene_index=scene_index,
+            props=environment_props,
+        )
 
-    x_norm, y_norm, scale_mul, facing = _clamp_safe_character_pos(character_position)
-    char_cx = width * x_norm - pan_x * 45.0
-    char_ground_y = max(float(horizon_y) + 28.0, height * y_norm)
-    base_scale = (min(width, height) / 1080.0) * 1.18 * zoom * scale_mul
+        x_norm, y_norm, scale_mul, facing = _clamp_safe_character_pos(character_position)
+        char_cx = width * x_norm - pan_x * 45.0
+        char_ground_y = max(float(horizon_y) + 28.0, height * y_norm)
+        base_scale = (min(width, height) / 1080.0) * 1.18 * zoom * scale_mul
 
-    draw_character_rig(
-        draw=draw,
-        center_x=char_cx,
-        ground_y=char_ground_y,
-        scale=base_scale,
-        profile=profile,
-        action=character_action,
-        expression=character_expression,
-        progress_t=progress_t,
-        rim_color=palette["rim"],
-        facing=facing,
-    )
-
-    draw_foreground_layer(draw=draw, w=width, h=height, palette=palette, pan_x=pan_x)
+        draw_character_rig(
+            draw=draw,
+            center_x=char_cx,
+            ground_y=char_ground_y,
+            scale=base_scale,
+            profile=profile,
+            action=character_action,
+            expression=character_expression,
+            progress_t=progress_t,
+            rim_color=palette["rim"],
+            facing=facing,
+        )
+        draw_foreground_layer(draw=draw, w=width, h=height, palette=palette, pan_x=pan_x)
+    else:
+        subject = infer_visual_subject(visual_subject, title, visual_cue, environment_setting)
+        render_subject_scene(
+            img=img,
+            subject=subject,
+            progress_t=progress_t,
+            zoom=zoom,
+            pan_x=pan_x,
+            scene_index=scene_index,
+        )
+        draw = ImageDraw.Draw(img)
 
     # Story-only kinetic emphasis text in upper portrait safe zone (no ULTRON branding)
     emphasis = (on_screen_text or "").strip()
@@ -212,6 +229,8 @@ def generate_scene_clips(
         char_pos = scene.get("characterPosition") if isinstance(scene.get("characterPosition"), dict) else None
         env_props = scene.get("environmentProps") if isinstance(scene.get("environmentProps"), list) else None
         transition_type = str(scene.get("transitionType") or ("iris_reveal" if idx == 0 else "cut"))
+        visual_subject = str(scene.get("visualSubject") or "") or None
+        show_presenter = bool(scene.get("showPresenter", False))
 
         scene_sub = scenes_dir / f"scene_{idx:03d}"
         scene_sub.mkdir(parents=True, exist_ok=True)
@@ -234,6 +253,8 @@ def generate_scene_clips(
                 character_position=char_pos,
                 environment_props=env_props,
                 transition_type=transition_type,
+                visual_subject=visual_subject,
+                show_presenter=show_presenter,
             )
             img.save(scene_sub / f"frame_{k:02d}.png", format="PNG")
         generated.append(scene_sub)

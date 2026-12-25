@@ -14,7 +14,10 @@ from worker.pipeline.qc import run_quality_check
 from worker.pipeline.render import render_final_video
 from worker.pipeline.scenes import generate_scene_clips, generate_thumbnail
 from worker.pipeline.sound_design import apply_sound_design_mix
-from worker.pipeline.subtitles import generate_srt_subtitles
+from worker.pipeline.subtitles import (
+    generate_srt_subtitles,
+    generate_word_by_word_ass,
+)
 from worker.storage.drive_uploader import GoogleDriveUploader
 
 
@@ -118,9 +121,31 @@ def run_job(
         aspect_ratio=aspect_ratio,
     )
 
-    # Stage 3: Subtitles
-    srt_path = job_work_dir / f"{job_id}.srt"
-    generate_srt_subtitles(scenes, narration_res["sceneDurations"], srt_path)
+    # Stage 3: Subtitles (word_by_word default or none)
+    caption_mode = str(job.get("captionMode") or "word_by_word")
+    if aspect_ratio == "9:16":
+        width, height, fps = 1080, 1920, max(30, fps)
+
+    srt_path: Optional[Path] = job_work_dir / f"{job_id}.srt"
+    ass_path: Optional[Path] = job_work_dir / f"{job_id}.ass"
+    if caption_mode == "none":
+        srt_path = None
+        ass_path = None
+    else:
+        generate_srt_subtitles(
+            scenes,
+            narration_res["sceneDurations"],
+            srt_path,
+            caption_mode=caption_mode,
+        )
+        ass_path = generate_word_by_word_ass(
+            scenes,
+            narration_res["sceneDurations"],
+            ass_path,
+            width=width,
+            height=height,
+            caption_mode=caption_mode,
+        )
 
     # Stage 4: FFmpeg Render
     _check_heartbeat(client, job_id)
@@ -144,6 +169,9 @@ def run_job(
         fps=fps,
         crf=crf,
         max_threads=max_threads,
+        caption_mode=caption_mode,
+        subtitle_ass=ass_path,
+        aspect_ratio=aspect_ratio,
     )
 
     # Stage 5: Quality Control
@@ -168,6 +196,7 @@ def run_job(
         expected_fps=fps,
         scenes=scenes,
         scene_dirs=scene_dirs,
+        caption_mode=caption_mode,
     )
     if not qc_report.get("overallPassed"):
         raise RuntimeError(f"Quality control failed: {qc_report.get('suggestedCorrections')}")
@@ -198,26 +227,33 @@ def run_job(
         subfolder_name="01 - Generated Videos",
         mime_type="video/mp4",
     )
-    subtitle_artifact = uploader.upload_file(
-        local_path=srt_path,
-        parent_folder_id=subtitle_folder_id,
-        subfolder_name="05 - Subtitles",
-        mime_type="application/x-subrip",
-    )
+    drive_artifacts = [video_artifact]
+    subtitle_ref = ""
+    if srt_path is not None and srt_path.is_file():
+        subtitle_artifact = uploader.upload_file(
+            local_path=srt_path,
+            parent_folder_id=subtitle_folder_id,
+            subfolder_name="05 - Subtitles",
+            mime_type="application/x-subrip",
+        )
+        drive_artifacts.append(subtitle_artifact)
+        subtitle_ref = str(subtitle_artifact["filename"])
+
     thumb_artifact = uploader.upload_file(
         local_path=thumb_path,
         parent_folder_id=assets_folder_id,
         subfolder_name="06 - Assets",
         mime_type="image/png",
     )
+    drive_artifacts.append(thumb_artifact)
 
     # Stage 7: Mark READY_FOR_REVIEW
     return client.complete_job(
         job_id=job_id,
         video_ref=str(video_artifact["filename"]),
-        subtitle_ref=str(subtitle_artifact["filename"]),
+        subtitle_ref=subtitle_ref,
         quality_report=qc_report,
-        drive_artifacts=[video_artifact, subtitle_artifact, thumb_artifact],
+        drive_artifacts=drive_artifacts,
         script=script,
         narration_provider_used=provider_used,
     )
